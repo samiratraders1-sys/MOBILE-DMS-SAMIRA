@@ -1,4 +1,4 @@
-name: Deploy Web App (GitHub Pages)
+name: Deploy Web App (gh-pages)
 
 on:
   workflow_dispatch:
@@ -9,16 +9,14 @@ on:
       - '.github/workflows/deploy-rules.yml'
 
 permissions:
-  contents: read
-  pages: write
-  id-token: write
+  contents: write
 
 concurrency:
-  group: pages
+  group: gh-pages
   cancel-in-progress: true
 
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,22 +27,16 @@ jobs:
 
       - run: npm install
 
-      - name: Build (vite, repo subpath)
-        run: npx vite build --base=/MOBILE-DMS-SAMIRA/
+      - name: Build (relative base — CDN-friendly)
+        run: npx vite build --base=./
 
       - name: SPA fallback (404.html)
         run: cp dist/index.html dist/404.html
 
-      - uses: actions/upload-pages-artifact@v3
+      - name: Publish to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
         with:
-          path: dist
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_branch: gh-pages
+          publish_dir: ./dist
+          force_orphan: true
