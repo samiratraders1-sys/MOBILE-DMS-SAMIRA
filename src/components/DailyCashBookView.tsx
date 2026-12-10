@@ -52,6 +52,8 @@ const formatTimeSafely = (createdAtVal: any): string => {
   return d.toLocaleTimeString("bn-BD", { hour: "numeric", minute: "numeric", hour12: true });
 };
 
+import { generateCashBook, reconcileCashAndCustody } from "../lib/collectionEngine";
+
 interface DailyCashBookViewProps {
   accounts: any[];
   payments: any[];
@@ -60,6 +62,7 @@ interface DailyCashBookViewProps {
   customers: any[];
   suppliers: any[];
   staff: any[];
+  ledgerEntries?: any[];
   role: string;
   user: any;
 }
@@ -72,6 +75,7 @@ export default function DailyCashBookView({
   customers = [],
   suppliers = [],
   staff = [],
+  ledgerEntries = [],
   role = "staff",
   user
 }: DailyCashBookViewProps) {
@@ -148,295 +152,47 @@ export default function DailyCashBookView({
     setSelectedDate(`${year}-${month}-${day}`);
   };
 
-  // Identify active accounts based on the selected account type filter
-  const activeAccounts = useMemo(() => {
-    const uniques = new Map<string, any>();
-    (accounts || []).forEach(acc => {
-      const nameKey = (acc.name || "").trim().toLowerCase();
-      // Ensure name-based uniqueness matching our FinanceView rules
-      if (!uniques.has(nameKey)) {
-        uniques.set(nameKey, acc);
-      }
+  // Single Source of Truth Cash Book derived purely from Universal Ledger (`ledger_entries`)
+  const cashBook = useMemo(() => {
+    return generateCashBook({
+      ledgerEntries,
+      accounts,
+      selectedDate,
+      accountTypeFilter: selectedTypeFilter,
+      categoryFilter: selectedCategoryFilter,
+      safetyThreshold,
+      customers,
+      suppliers,
+      staff,
     });
+  }, [
+    ledgerEntries,
+    accounts,
+    selectedDate,
+    selectedTypeFilter,
+    selectedCategoryFilter,
+    safetyThreshold,
+    customers,
+    suppliers,
+    staff,
+  ]);
 
-    const list = Array.from(uniques.values());
-    if (selectedTypeFilter === "All") return list;
-
-    return list.filter(acc => {
-      const type = acc.type || "Cash";
-      return type === selectedTypeFilter;
+  const reconciliation = useMemo(() => {
+    return reconcileCashAndCustody({
+      ledgerEntries,
+      accounts,
+      payments,
+      transfers,
+      summaries,
+      selectedDate,
+      safetyThreshold,
     });
-  }, [accounts, selectedTypeFilter]);
+  }, [ledgerEntries, accounts, payments, transfers, summaries, selectedDate, safetyThreshold]);
 
-  const activeAccountIds = useMemo(() => new Set(activeAccounts.map(a => a.id)), [activeAccounts]);
-
-  const hasCashAccounts = useMemo(() => {
-     return activeAccounts.some(acc => (acc.type || "Cash") === "Cash");
-  }, [activeAccounts]);
-
-  // Compile all available categories for the transaction category dropdown filter
-  const availableCategories = useMemo(() => {
-    const cats = new Set<string>();
-    cats.add("ডেলিভারি কালেকশন (Settled)");
-    cats.add("তহবিল স্থানান্তর (ইন)");
-    cats.add("তহবিল স্থানান্তর (আউট)");
-    
-    (payments || []).forEach(p => {
-      if (p.category) {
-        cats.add(p.category);
-      }
-    });
-    return Array.from(cats);
-  }, [payments]);
-
-  // Utility to find customer, supplier or staff name by id or exact match
-  const getEntityName = (entityId: string, category: string, desc: string) => {
-    if (!entityId) {
-      const descClean = (desc || "").toLowerCase();
-      const matchedCustomer = customers.find(c => c.name && descClean.includes(c.name.toLowerCase()));
-      if (matchedCustomer) return matchedCustomer.name;
-      const matchedSupplier = suppliers.find(s => s.name && descClean.includes(s.name.toLowerCase()));
-      if (matchedSupplier) return matchedSupplier.name;
-      const matchedStaff = staff.find(s => s.name && descClean.includes(s.name.toLowerCase()));
-      if (matchedStaff) return matchedStaff.name;
-      return "সাধারণ খাত (General)";
-    }
-    const idStr = String(entityId).trim().toLowerCase();
-    const foundStaff = staff.find(s => String(s.id).trim().toLowerCase() === idStr || (s.name && s.name.trim().toLowerCase() === idStr));
-    if (foundStaff) return foundStaff.name;
-    const foundSupplier = suppliers.find(s => String(s.id).trim().toLowerCase() === idStr || (s.name && s.name.trim().toLowerCase() === idStr));
-    if (foundSupplier) return foundSupplier.name;
-    const foundCustomer = customers.find(c => String(c.id).trim().toLowerCase() === idStr || (c.name && c.name.trim().toLowerCase() === idStr));
-    if (foundCustomer) return foundCustomer.name;
-    if (idStr === "cash" || desc.toLowerCase().includes("कাস্টমার") || desc.toLowerCase().includes("cash")) {
-      return "নগদ কাস্টমার (POS / Retail)";
-    }
-    return entityId;
-  };
-
-  // Helper properties to calculate balances
-  // We want to calculate the cumulative balance of all active accounts up to the day *before* selectedDate
-  const balances = useMemo(() => {
-    const selTime = new Date(selectedDate).getTime();
-
-    // Opening balances sum of all active accounts
-    const initialOpening = activeAccounts.reduce((sum, acc) => sum + Number(acc.openingBalance || 0), 0);
-
-    // Filter payments, transfers and loadsheets prior to selectedDate
-    // For payments & transfers & loadsheets, we parse their date string
-    const pInPrev = payments.filter(p => {
-      if (!p.date || !p.accountId || !activeAccountIds.has(p.accountId)) return false;
-      return p.type === "in" && new Date(p.date).getTime() < selTime;
-    }).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-
-    const pOutPrev = payments.filter(p => {
-      if (!p.date || !p.accountId || !activeAccountIds.has(p.accountId)) return false;
-      return (p.type === "out" || p.category === "Supplier Payment") && new Date(p.date).getTime() < selTime;
-    }).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-
-    const transfersInPrev = transfers.filter(t => {
-      if (!t.date || !t.toAccountId || !activeAccountIds.has(t.toAccountId)) return false;
-      return new Date(t.date).getTime() < selTime;
-    }).reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
-    const transfersOutPrev = transfers.filter(t => {
-      if (!t.date || !t.fromAccountId || !activeAccountIds.has(t.fromAccountId)) return false;
-      return new Date(t.date).getTime() < selTime;
-    }).reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
-    // Settle operations prior to date
-    let settlementsInPrev = 0;
-    // Settlements always go to cash accounts according to our logic
-    settlementsInPrev = hasCashAccounts
-      ? summaries
-          .filter(s => {
-            if (s.status !== 'settled' || !s.date) return false;
-            return new Date(s.date).getTime() < selTime;
-          })
-          .reduce((sum, s) => {
-            const sumPaid = (s.payments || []).reduce((val: number, p: any) => val + Number(p.amount || 0), 0);
-            return sum + sumPaid;
-          }, 0)
-      : 0;
-
-    const openingBalance = initialOpening + pInPrev + transfersInPrev + settlementsInPrev - pOutPrev - transfersOutPrev;
-
-    // INFLOWS on selectedDate
-    const datePaymentsIn = payments.filter(p => {
-      return p.date === selectedDate && p.accountId && activeAccountIds.has(p.accountId) && p.type === "in";
-    });
-
-    const dateTransfersIn = transfers.filter(t => {
-      return t.date === selectedDate && t.toAccountId && activeAccountIds.has(t.toAccountId);
-    });
-
-    const dateSettlementsIn = hasCashAccounts
-      ? summaries.filter(s => {
-          return s.status === 'settled' && s.date === selectedDate;
-        })
-      : [];
-
-    // OUTFLOWS on selectedDate
-    const datePaymentsOut = payments.filter(p => {
-      return p.date === selectedDate && p.accountId && activeAccountIds.has(p.accountId) && (p.type === "out" || p.category === "Supplier Payment");
-    });
-
-    const dateTransfersOut = transfers.filter(t => {
-      return t.date === selectedDate && t.fromAccountId && activeAccountIds.has(t.fromAccountId);
-    });
-
-    // Build lists for display
-    const inflowList = [
-      ...datePaymentsIn.map(p => ({
-        id: p.id,
-        type: "payment",
-        category: p.category || "অন্যান্য প্রাপ্তি",
-        desc: p.description || "নগদ জমা",
-        amount: Number(p.amount || 0),
-        time: formatTimeSafely(p.createdAt),
-        accName: accounts.find(a => a.id === p.accountId)?.name || "ক্যাশ",
-        entity: getEntityName(p.entityId || "", p.category || "", p.description || "")
-      })),
-      ...dateTransfersIn.map(t => ({
-        id: t.id,
-        type: "transfer",
-        category: "তহবিল স্থানান্তর (ইন)",
-        desc: `স্থানান্তর: ${accounts.find(a => a.id === t.fromAccountId)?.name || "অন্য হিসাব"} থেকে প্রাপ্ত`,
-        amount: Number(t.amount || 0),
-        time: formatTimeSafely(t.createdAt),
-        accName: accounts.find(a => a.id === t.toAccountId)?.name || "ক্যাশ",
-        entity: "তহবিল স্থানান্তর (Bank/Mobile/Cash)"
-      })),
-      ...dateSettlementsIn.map(s => {
-        const sumPaid = (s.payments || []).reduce((val: number, p: any) => val + Number(p.amount || 0), 0);
-        return {
-          id: s.id,
-          type: "settlement",
-          category: "ডেলিভারি কালেকশন (Settled)",
-          desc: `রুট: ${s.routeName || "N/A"} (DSR: ${s.dsrName || "N/A"})`,
-          amount: sumPaid,
-          time: formatTimeSafely(s.settledAt),
-          accName: "ম্যানেজার ক্যাশ বক্স (Cash)",
-          entity: s.srName ? `SR: ${s.srName}` : "ডেলিভারি কালেকশন"
-        };
-      })
-    ];
-
-    const outflowList = [
-      ...datePaymentsOut.map(p => ({
-        id: p.id,
-        type: "payment",
-        category: p.category || "খরচ / পরিশোধ",
-        desc: p.description || "ক্যাশ পেমেন্ট",
-        amount: Number(p.amount || 0),
-        time: formatTimeSafely(p.createdAt),
-        accName: accounts.find(a => a.id === p.accountId)?.name || "ক্যাশ",
-        entity: getEntityName(p.entityId || "", p.category || "", p.description || "")
-      })),
-      ...dateTransfersOut.map(t => ({
-        id: t.id,
-        type: "transfer",
-        category: "তহবিল স্থানান্তর (আউট)",
-        desc: `স্থানান্তর: ${accounts.find(a => a.id === t.toAccountId)?.name || "অন্য হিসাব"}-এ প্রেরিত`,
-        amount: Number(t.amount || 0),
-        time: formatTimeSafely(t.createdAt),
-        accName: accounts.find(a => a.id === t.fromAccountId)?.name || "ক্যাশ",
-        entity: "তহবিল স্থানান্তর (Bank/Mobile/Cash)"
-      }))
-    ];
-
-    // Apply category filter
-    const finalInflowList = selectedCategoryFilter === "All"
-      ? inflowList
-      : inflowList.filter(item => item.category === selectedCategoryFilter);
-
-    const finalOutflowList = selectedCategoryFilter === "All"
-      ? outflowList
-      : outflowList.filter(item => item.category === selectedCategoryFilter);
-
-    const totalInflow = finalInflowList.reduce((sum, item) => sum + item.amount, 0);
-    const totalOutflow = finalOutflowList.reduce((sum, item) => sum + item.amount, 0);
-    
-    const actualInflowVolume = inflowList.reduce((sum, item) => sum + item.amount, 0);
-    const actualOutflowVolume = outflowList.reduce((sum, item) => sum + item.amount, 0);
-    const closingBalance = openingBalance + actualInflowVolume - actualOutflowVolume;
-
-    return {
-      openingBalance,
-      totalInflow,
-      totalOutflow,
-      closingBalance,
-      inflowList: finalInflowList,
-      outflowList: finalOutflowList,
-      rawInflowList: inflowList,
-      rawOutflowList: outflowList
-    };
-  }, [selectedDate, activeAccounts, activeAccountIds, payments, transfers, summaries, accounts, customers, suppliers, staff, selectedCategoryFilter, hasCashAccounts]);
-
-  // Memoized 7-day trend calculations for closing cash-on-hand
-  const sevenDaysTrend = useMemo(() => {
-    const list: { dateStr: string; label: string; closingBalance: number; threshold: number; }[] = [];
-    const baseDate = new Date(selectedDate);
-    if (isNaN(baseDate.getTime())) return [];
-
-    const initialOpening = activeAccounts.reduce((sum, acc) => sum + Number(acc.openingBalance || 0), 0);
-
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(baseDate);
-      d.setDate(d.getDate() - i);
-      const yr = d.getFullYear();
-      const mo = String(d.getMonth() + 1).padStart(2, "0");
-      const dy = String(d.getDate()).padStart(2, "0");
-      const dayStr = `${yr}-${mo}-${dy}`;
-
-      // Calculate closing balance up to and including dayStr
-      const pIn = payments.filter(p => {
-        if (!p.date || !p.accountId || !activeAccountIds.has(p.accountId)) return false;
-        return p.type === "in" && p.date <= dayStr;
-      }).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-
-      const pOut = payments.filter(p => {
-        if (!p.date || !p.accountId || !activeAccountIds.has(p.accountId)) return false;
-        return (p.type === "out" || p.category === "Supplier Payment") && p.date <= dayStr;
-      }).reduce((sum, p) => sum + Number(p.amount || 0), 0);
-
-      const transfersIn = transfers.filter(t => {
-        if (!t.date || !t.toAccountId || !activeAccountIds.has(t.toAccountId)) return false;
-        return t.date <= dayStr;
-      }).reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
-      const transfersOut = transfers.filter(t => {
-        if (!t.date || !t.fromAccountId || !activeAccountIds.has(t.fromAccountId)) return false;
-        return t.date <= dayStr;
-      }).reduce((sum, t) => sum + Number(t.amount || 0), 0);
-
-      const settlementsIn = hasCashAccounts
-        ? summaries
-            .filter(s => {
-              if (s.status !== 'settled' || !s.date) return false;
-              return s.date <= dayStr;
-            })
-            .reduce((sum, s) => {
-              const sumPaid = (s.payments || []).reduce((val: number, p: any) => val + Number(p.amount || 0), 0);
-              return sum + sumPaid;
-            }, 0)
-        : 0;
-
-      const computedClosing = initialOpening + pIn + transfersIn + settlementsIn - pOut - transfersOut;
-
-      const monthNamesBengali = ["জানু", "ফেব্রু", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টে", "অক্টো", "নভে", "ডিসে"];
-      const formattedLabel = `${d.getDate()} ${monthNamesBengali[d.getMonth()]}`;
-
-      list.push({
-        dateStr: dayStr,
-        label: formattedLabel,
-        closingBalance: computedClosing,
-        threshold: safetyThreshold
-      });
-    }
-
-    return list;
-  }, [selectedDate, activeAccounts, activeAccountIds, payments, transfers, summaries, safetyThreshold, hasCashAccounts]);
+  const activeAccounts = cashBook.activeAccounts;
+  const availableCategories = cashBook.availableCategories;
+  const balances = cashBook;
+  const sevenDaysTrend = cashBook.sevenDaysTrend;
 
   // Handle direct print - utilizing standard window.print()
   const handlePrint = () => {
@@ -1034,6 +790,49 @@ export default function DailyCashBookView({
               </tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* CUSTODY CHAIN & RECONCILIATION BAR (Customer -> Collector -> Manager -> Admin -> Bank) */}
+      <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-3 print:hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-indigo-600" />
+            <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider">
+              ক্যাশ কাস্টডি চেইন ও রিকনসিলিয়েশন (Collector → Manager → Admin → Bank)
+            </h3>
+          </div>
+          {reconciliation.pendingExposure.totalPendingAmount > 0 && (
+            <span className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-700">
+              অপেক্ষমান অনুমোদন (লেজারে যুক্ত নয়): {formatCurrency(reconciliation.pendingExposure.totalPendingAmount)}
+            </span>
+          )}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+          <div className="p-3 rounded-2xl bg-sky-50/70 border border-sky-100">
+            <span className="text-[10px] font-bold text-sky-700 block">কালেক্টর / DSR হোল্ডিং</span>
+            <span className="text-base font-black text-slate-900 font-mono mt-0.5 block">
+              {formatCurrency(reconciliation.custodyPipeline.collectorHolding)}
+            </span>
+          </div>
+          <div className="p-3 rounded-2xl bg-amber-50/70 border border-amber-100">
+            <span className="text-[10px] font-bold text-amber-700 block">ম্যানেজার ক্যাশ বক্স</span>
+            <span className="text-base font-black text-slate-900 font-mono mt-0.5 block">
+              {formatCurrency(reconciliation.custodyPipeline.managerHolding)}
+            </span>
+          </div>
+          <div className="p-3 rounded-2xl bg-indigo-50/70 border border-indigo-100">
+            <span className="text-[10px] font-bold text-indigo-700 block">অ্যাডমিন ক্যাশ ভল্ট</span>
+            <span className="text-base font-black text-slate-900 font-mono mt-0.5 block">
+              {formatCurrency(reconciliation.custodyPipeline.adminHolding)}
+            </span>
+          </div>
+          <div className="p-3 rounded-2xl bg-emerald-50/70 border border-emerald-100">
+            <span className="text-[10px] font-bold text-emerald-700 block">ব্যাংক ও মোবাইল ব্যাংকিং</span>
+            <span className="text-base font-black text-slate-900 font-mono mt-0.5 block">
+              {formatCurrency(reconciliation.custodyPipeline.bankHolding + reconciliation.custodyPipeline.mobileHolding)}
+            </span>
+          </div>
         </div>
       </div>
 

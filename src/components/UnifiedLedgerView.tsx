@@ -19,7 +19,14 @@ import {
   CreditCard,
   Sliders
 } from "lucide-react";
-import { calculateRunningBalance, getCustomerSupplierDueBreakdown, LedgerTransaction } from "../lib/ledgerEngine";
+import {
+  calculateRunningBalance,
+  generateCustomerLedger,
+  generateDsrLedger,
+  generateSupplierLedger,
+  getCustomerSupplierDueBreakdown,
+  LedgerTransaction,
+} from "../lib/ledgerEngine";
 import { formatCurrency } from "../lib/utils";
 import toast from "react-hot-toast";
 
@@ -77,6 +84,25 @@ export default function UnifiedLedgerView({
     if (activeEntityId) return filteredEntities.find(e => e.id === activeEntityId) || filteredEntities[0];
     return filteredEntities[0] || null;
   }, [filteredEntities, activeEntityId]);
+
+  // Read-only derived balances from Universal Ledger (`ledger_entries`) + openingBalance
+  const derivedBalanceMap = useMemo(() => {
+    const map = new Map<string, number>();
+    const { byCustomer } = generateCustomerLedger(transactions, { suppliers });
+    const { bySupplier } = generateSupplierLedger(transactions);
+    const { byDsr } = generateDsrLedger(transactions);
+
+    customers.forEach((c: any) => {
+      map.set(c.id, Number(c.openingBalance || 0) + (byCustomer[c.id]?.balance || 0));
+    });
+    suppliers.forEach((s: any) => {
+      map.set(s.id, Number(s.openingBalance || 0) + (bySupplier[s.id]?.balance || 0));
+    });
+    staff.forEach((st: any) => {
+      map.set(st.id, Number(st.openingBalance || 0) + (byDsr[st.id]?.balance || 0));
+    });
+    return map;
+  }, [customers, suppliers, staff, transactions]);
 
   // Unified transactions for active entity
   const entityTransactions = useMemo(() => {
@@ -267,12 +293,19 @@ export default function UnifiedLedgerView({
                       </p>
                     </div>
                     <div className="text-right">
-                      <span className={`text-xs font-black ${Number(e.balance || 0) >= 0 ? "text-rose-600" : "text-emerald-600"}`}>
-                        {formatCurrency(Math.abs(Number(e.balance || 0)))}
-                      </span>
-                      <p className="text-[9px] text-slate-400 uppercase font-extrabold">
-                        {Number(e.balance || 0) >= 0 ? "বকেয়া" : "জমা"}
-                      </p>
+                      {(() => {
+                        const bal = derivedBalanceMap.get(e.id) ?? Number(e.openingBalance || 0);
+                        return (
+                          <>
+                            <span className={`text-xs font-black ${bal >= 0 ? "text-rose-600" : "text-emerald-600"}`}>
+                              {formatCurrency(Math.abs(bal))}
+                            </span>
+                            <p className="text-[9px] text-slate-400 uppercase font-extrabold">
+                              {bal >= 0 ? "বকেয়া" : "জমা"}
+                            </p>
+                          </>
+                        );
+                      })()}
                     </div>
                   </button>
                 );
@@ -306,9 +339,14 @@ export default function UnifiedLedgerView({
 
                   <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-200 text-right shrink-0">
                     <p className="text-[10px] font-black text-slate-400 uppercase">মোট নিট বাকি (Total Net Due)</p>
-                    <p className={`text-2xl font-black ${Number(activeEntity.balance || supplierBreakdown.totalDue || 0) >= 0 ? "text-rose-600" : "text-emerald-600"}`}>
-                      {formatCurrency(Math.abs(Number(activeEntity.balance || supplierBreakdown.totalDue || 0)))}
-                    </p>
+                    {(() => {
+                      const activeBal = derivedBalanceMap.get(activeEntity.id) ?? (supplierBreakdown.totalDue + Number(activeEntity.openingBalance || 0));
+                      return (
+                        <p className={`text-2xl font-black ${activeBal >= 0 ? "text-rose-600" : "text-emerald-600"}`}>
+                          {formatCurrency(Math.abs(activeBal))}
+                        </p>
+                      );
+                    })()}
                   </div>
                 </div>
 

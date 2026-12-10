@@ -96,9 +96,9 @@ function getInitialMockData(collectionName: string): any[] {
       ];
     case "customers":
       return [
-        { id: "c1", name: "Al-Madina Store", contactPerson: "Haji Abdul", phone: "01711223344", address: "Mirpur, Dhaka", routeId: "r1", creditLimit: 50000, balance: 12500, companyId: "samira-traders", createdAt: { seconds: 1719541200 } },
-        { id: "c2", name: "Mayer Doa Grocery", contactPerson: "Rasel Ahmed", phone: "01822334455", address: "Uttara, Dhaka", routeId: "r2", creditLimit: 30000, balance: 4500, companyId: "samira-traders", createdAt: { seconds: 1719541300 } },
-        { id: "c3", name: "Bismillah Departmental", contactPerson: "Kalam Mia", phone: "01933445566", address: "Banani, Dhaka", routeId: "r1", creditLimit: 100000, balance: 0, companyId: "samira-traders", createdAt: { seconds: 1719541400 } }
+        { id: "c1", name: "Al-Madina Store", contactPerson: "Haji Abdul", phone: "01711223344", address: "Mirpur, Dhaka", routeId: "r1", creditLimit: 50000, openingBalance: 12500, companyId: "samira-traders", createdAt: { seconds: 1719541200 } },
+        { id: "c2", name: "Mayer Doa Grocery", contactPerson: "Rasel Ahmed", phone: "01822334455", address: "Uttara, Dhaka", routeId: "r2", creditLimit: 30000, openingBalance: 4500, companyId: "samira-traders", createdAt: { seconds: 1719541300 } },
+        { id: "c3", name: "Bismillah Departmental", contactPerson: "Kalam Mia", phone: "01933445566", address: "Banani, Dhaka", routeId: "r1", creditLimit: 100000, openingBalance: 0, companyId: "samira-traders", createdAt: { seconds: 1719541400 } }
       ];
     case "routes":
       return [
@@ -511,6 +511,12 @@ export function useCollection<T>(collectionName: string) {
   };
 
   const remove = async (id: string) => {
+    const immutableCollections = ["ledger_entries", "stockMovements"];
+    if (immutableCollections.includes(collectionName)) {
+      toast.error("লেজার বা স্টক মুভমেন্ট ডিলিট করা নিষিদ্ধ — রিভার্সাল বা সমন্বয় (Adjustment) ব্যবহার করুন।");
+      return;
+    }
+
     const isDemoMode = localStorage.getItem("demo_user_session") !== null;
     if (isDemoMode) {
       try {

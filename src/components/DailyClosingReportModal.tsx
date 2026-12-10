@@ -18,6 +18,7 @@ import {
   ShieldCheck
 } from "lucide-react";
 import { formatCurrency } from "../lib/utils";
+import { getDailyClosingReportData } from "../lib/reportEngine";
 
 interface DailyClosingReportModalProps {
   isOpen: boolean;
@@ -28,6 +29,12 @@ interface DailyClosingReportModalProps {
   routes: any[];
   customers: any[];
   suppliers: any[];
+  ledgerEntries?: any[];
+  stockMovements?: any[];
+  accounts?: any[];
+  payments?: any[];
+  transfers?: any[];
+  summaries?: any[];
 }
 
 export default function DailyClosingReportModal({
@@ -38,7 +45,13 @@ export default function DailyClosingReportModal({
   staff = [],
   routes = [],
   customers = [],
-  suppliers = []
+  suppliers = [],
+  ledgerEntries = [],
+  stockMovements = [],
+  accounts = [],
+  payments = [],
+  transfers = [],
+  summaries = [],
 }: DailyClosingReportModalProps) {
   
   // Interactive accordion states to toggle detailed views
@@ -48,91 +61,47 @@ export default function DailyClosingReportModal({
     setExpandedSection(prev => prev === section ? null : section);
   };
 
-  // Fallback for summary during initialization or when modal is closed
-  const activeSummary = summary || {};
-
-  // Determine metadata
-  const routeName = routes.find(r => r.id === activeSummary.routeId)?.name || "Unknown Route";
-  const dsrName = staff.find(st => st.id === activeSummary.dsrId)?.name || "Unknown DSR";
-  const date = activeSummary.settlementDate || activeSummary.date || new Date().toISOString().split('T')[0];
-
-  // Raw values from activeSummary
-  const totalSalesValue = Number(activeSummary.salesValue || 0);
-  const totalFreeValue = Number(activeSummary.totalFreeValue || 0);
-  const totalDiscountValue = Number(activeSummary.totalDiscountValue || 0);
-  const totalDamageValue = Number(activeSummary.totalDamageValue || 0);
-  const totalExpenses = Number(activeSummary.totalExpenses || 0);
-  const totalCredits = Number(activeSummary.totalCredits || 0);
-  const totalPayments = Number(activeSummary.totalPayments || 0);
-  
-  const dsrPayable = Number(activeSummary.dsrPayable !== undefined ? activeSummary.dsrPayable : (totalSalesValue - totalFreeValue - totalDiscountValue - totalDamageValue - totalExpenses - totalCredits));
-  const dsrBalance = Number(activeSummary.dsrBalance !== undefined ? activeSummary.dsrBalance : (totalPayments - dsrPayable));
-
-  // 1. Dynamic Supplier-wise Net Sales & Returns Calculation
-  const supplierBreakdown = useMemo(() => {
-    const breakdown: Record<string, { assigned: number; returned: number; netSales: number; returnRate: number }> = {};
-    
-    // Process items in this settlement
-    (activeSummary.items || []).forEach((item: any) => {
-      const p = products.find(prod => prod.id === item.productId);
-      const sId = p?.supplierId || "all";
-      
-      const price = Number(item.price || p?.price || 0);
-      const totalPieces = Number(item.totalPieces || item.quantity || 0);
-      const returns = Number(item.returns || 0);
-      
-      const assignedVal = totalPieces * price;
-      const returnedVal = returns * price;
-      const netVal = Math.max(0, totalPieces - returns) * price;
-
-      if (!breakdown[sId]) {
-        breakdown[sId] = { assigned: 0, returned: 0, netSales: 0, returnRate: 0 };
-      }
-
-      breakdown[sId].assigned += assignedVal;
-      breakdown[sId].returned += returnedVal;
-      breakdown[sId].netSales += netVal;
+  // Pre-computed read-only projection from Reporting Engine (Zero UI calculations)
+  const projection = useMemo(() => {
+    return getDailyClosingReportData({
+      summary,
+      products,
+      staff,
+      routes,
+      customers,
+      suppliers,
+      ledgerEntries,
+      stockMovements,
+      accounts,
+      payments,
+      transfers,
+      summaries,
     });
+  }, [summary, products, staff, routes, customers, suppliers, ledgerEntries, stockMovements, accounts, payments, transfers, summaries]);
 
-    // Calculate rates
-    return Object.entries(breakdown).map(([id, data]) => {
-      const supp = suppliers.find(s => s.id === id);
-      const rate = data.assigned > 0 ? (data.returned / data.assigned) * 100 : 0;
-      return {
-        supplierId: id,
-        supplierName: supp ? (supp.company || supp.name) : "সাধারণ / সমস্ত সাপ্লায়ার",
-        assigned: data.assigned,
-        returned: data.returned,
-        netSales: data.netSales,
-        returnRate: rate
-      };
-    });
-  }, [activeSummary, products, suppliers]);
-
-  // Total metrics
-  const totalAssigned = supplierBreakdown.reduce((sum, item) => sum + item.assigned, 0);
-  const totalReturned = supplierBreakdown.reduce((sum, item) => sum + item.returned, 0);
-  const totalReturnRate = totalAssigned > 0 ? (totalReturned / totalAssigned) * 100 : 0;
-
-  // 2. Dynamic Inventory Valuation
-  const liveInventoryValue = useMemo(() => {
-    return products.reduce((sum, p) => sum + ((Number(p.stock) || 0) * (Number(p.price) || 0)), 0);
-  }, [products]);
-
-  // Yesterday's derived inventory
-  const derivedYesterdayInventoryValue = Math.max(0, liveInventoryValue + totalSalesValue - totalReturned);
-  const closingInventoryValue = liveInventoryValue + totalDamageValue;
-
-  // 3. Dynamic Customer Balance Reconciliation
-  const totalOutstandingDue = useMemo(() => {
-    return customers.reduce((sum, c) => sum + (Number(c.balance) || 0), 0);
-  }, [customers]);
-
-  const yesterdayTotalDue = Math.max(0, totalOutstandingDue - totalCredits + totalPayments);
-  const closingCustomerDue = yesterdayTotalDue - totalPayments + totalCredits;
-
-  // 4. Overall Liability
-  const overallLiability = liveInventoryValue + totalOutstandingDue;
+  const {
+    routeName,
+    dsrName,
+    date,
+    totalSalesValue,
+    totalFreeValue,
+    totalDiscountValue,
+    totalDamageValue,
+    totalExpenses,
+    totalCredits,
+    totalPayments,
+    dsrPayable,
+    dsrBalance,
+    supplierBreakdown,
+    totalAssigned,
+    totalReturned,
+    totalReturnRate,
+    derivedYesterdayInventoryValue,
+    closingInventoryValue,
+    yesterdayTotalDue,
+    closingCustomerDue,
+    overallLiability,
+  } = projection;
 
   // Early exit ONLY after all hooks have been unconditionally initialized
   if (!isOpen || !summary) return null;

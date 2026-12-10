@@ -140,62 +140,82 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
 
       // Automatically bootstrap Samira Traders for the admin email
-      if (db && (user.email === 'samiratraders1@gmail.com' || user.email === 'samiratraders.barguna@gmail.com')) {
+      const normalizedEmail = user.email?.trim().toLowerCase() || '';
+      if (db && (normalizedEmail === 'samiratraders1@gmail.com' || normalizedEmail === 'samiratraders.barguna@gmail.com')) {
+        let currentBootstrapPath = `admins/${user.uid}`;
         try {
-          // Ensure Company exists
-          await setDoc(doc(db, 'companies', 'samira-traders'), {
-            id: 'samira-traders',
-            name: 'Samira Traders',
-            logo: '',
-            address: 'Dhaka, Bangladesh',
-            phone: '+8801700000000',
-            email: 'samiratraders1@gmail.com',
-            status: 'active',
-            createdAt: new Date().toISOString()
-          }, { merge: true });
+          // 1. Ensure Admin document exists first so role-based rules resolve immediately
+          currentBootstrapPath = `admins/${user.uid}`;
+          const adminSnap = await getDoc(doc(db, 'admins', user.uid));
+          if (!adminSnap.exists() || adminSnap.data()?.email !== normalizedEmail || adminSnap.data()?.uid !== user.uid) {
+            await setDoc(doc(db, 'admins', user.uid), {
+              uid: user.uid,
+              email: normalizedEmail,
+              createdAt: adminSnap.data()?.createdAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString()
+            }, { merge: true });
+          }
 
-          // Ensure License exists
-          await setDoc(doc(db, 'licenses', 'lic-samira'), {
-            id: "lic-samira",
-            companyId: "samira-traders",
-            plan: "Enterprise",
-            status: "active",
-            type: "Lifetime",
-            expiryDate: "2036-12-31"
-          }, { merge: true });
-
-          // Ensure Subscription exists
-          await setDoc(doc(db, 'subscriptions', 'sub-samira'), {
-            id: "sub-samira",
-            companyId: "samira-traders",
-            status: "active"
-          }, { merge: true });
-
-          // Ensure User document exists under UID and has correct admin attributes
-          if (!userDocData || userDocData.companyId !== 'samira-traders' || userDocData.role !== 'admin') {
+          // 2. Ensure User document exists under UID and has correct admin attributes
+          currentBootstrapPath = `users/${user.uid}`;
+          if (!userDocData || userDocData.companyId !== 'samira-traders' || userDocData.role !== 'admin' || userDocData.uid !== user.uid) {
             userDocData = {
               ...userDocData,
               uid: user.uid,
               name: userDocData?.name || user.displayName || 'Samira Admin',
-              email: user.email?.trim().toLowerCase(),
+              email: normalizedEmail,
               role: 'admin',
               roleId: 'admin',
               companyId: 'samira-traders',
               createdAt: userDocData?.createdAt || new Date().toISOString()
             };
-            await setDoc(doc(db, 'users', user.uid), userDocData);
+            await setDoc(doc(db, 'users', user.uid), userDocData, { merge: true });
           }
 
-          // Ensure Admin document exists
-          await setDoc(doc(db, 'admins', user.uid), {
-            uid: user.uid,
-            email: user.email?.trim().toLowerCase(),
-            createdAt: new Date().toISOString()
-          }, { merge: true });
+          // 3. Ensure Company exists
+          currentBootstrapPath = 'companies/samira-traders';
+          const companySnap = await getDoc(doc(db, 'companies', 'samira-traders'));
+          if (!companySnap.exists()) {
+            await setDoc(doc(db, 'companies', 'samira-traders'), {
+              id: 'samira-traders',
+              name: 'Samira Traders',
+              logo: '',
+              address: 'Dhaka, Bangladesh',
+              phone: '+8801700000000',
+              email: 'samiratraders1@gmail.com',
+              status: 'active',
+              createdAt: new Date().toISOString()
+            }, { merge: true });
+          }
+
+          // 4. Ensure License exists
+          currentBootstrapPath = 'licenses/lic-samira';
+          const licenseSnap = await getDoc(doc(db, 'licenses', 'lic-samira'));
+          if (!licenseSnap.exists()) {
+            await setDoc(doc(db, 'licenses', 'lic-samira'), {
+              id: "lic-samira",
+              companyId: "samira-traders",
+              plan: "Enterprise",
+              status: "active",
+              type: "Lifetime",
+              expiryDate: "2036-12-31"
+            }, { merge: true });
+          }
+
+          // 5. Ensure Subscription exists
+          currentBootstrapPath = 'subscriptions/sub-samira';
+          const subSnap = await getDoc(doc(db, 'subscriptions', 'sub-samira'));
+          if (!subSnap.exists()) {
+            await setDoc(doc(db, 'subscriptions', 'sub-samira'), {
+              id: "sub-samira",
+              companyId: "samira-traders",
+              status: "active"
+            }, { merge: true });
+          }
 
           currentCompanyId = 'samira-traders';
         } catch (err) {
-          console.error("Error bootstrapping admin records:", err);
+          console.error(`Error bootstrapping admin records at ${currentBootstrapPath}:`, err);
         }
       }
 

@@ -70,13 +70,15 @@ export default function AuthScreen({ onEnterDemo }: AuthScreenProps) {
         uid = `local_uid_${Date.now()}`;
       }
 
-      // 2. Format user object
+      // 2. Format user object (never persist plaintext password to Firestore)
+      const safeRole = regRole === "admin" ? "view-only" : regRole;
       const newUserRecord = {
         name: regName.trim(),
         email: formattedEmail,
         username: cleanedUsername,
-        password: regPassword,
-        role: regRole,
+        role: safeRole,
+        roleId: safeRole,
+        companyId: localStorage.getItem("companyId") || "samira-traders",
         uid: uid,
         authMethod: "username_password",
         createdAt: new Date().toISOString()
@@ -84,10 +86,10 @@ export default function AuthScreen({ onEnterDemo }: AuthScreenProps) {
 
       // 3. Write to Firestore
       try {
-        const { collection, addDoc } = await import("firebase/firestore");
-        const { db } = await import("../lib/firebase");
-        if (db) {
-          await addDoc(collection(db, "users"), newUserRecord);
+        const { doc, setDoc } = await import("firebase/firestore");
+        const { db, auth } = await import("../lib/firebase");
+        if (db && auth.currentUser && uid && !uid.startsWith("local_uid_")) {
+          await setDoc(doc(db, "users", uid), newUserRecord, { merge: true });
           toast.success("ডাটাবেজে ইউজার অ্যাকাউন্ট সফলভাবে সংরক্ষিত হয়েছে!");
         }
       } catch (dbError: any) {

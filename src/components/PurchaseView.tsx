@@ -2,14 +2,19 @@ import React, { useState } from "react";
 import { Plus, Search, Trash2, Pencil, X, Sparkles } from "lucide-react";
 import { formatCurrency } from "../lib/utils";
 import toast from "react-hot-toast";
-import { recordStockMovement } from "../lib/inventoryEngine";
+import {
+  applyInventoryMovements,
+  recordPurchaseStock,
+  recordPurchaseReturnStock,
+  type InventoryMovementRequest,
+} from "../lib/inventoryEngine";
 import { useFormAutoSave } from "../hooks/useFormAutoSave";
 import { useConfirm } from "../context/ConfirmContext";
 
 interface PurchaseViewProps {
   products: any[];
   suppliers: any[];
-  addPurchase: (purchase: any) => void;
+  addPurchase: (purchase: any) => any;
   updateProduct: (id: string, product: any) => void;
   addPayment: (payment: any) => void;
   purchases?: any[];
@@ -24,7 +29,6 @@ export default function PurchaseView({
   products, 
   suppliers, 
   addPurchase, 
-  updateProduct, 
   addPayment,
   purchases = [],
   removePurchase,
@@ -156,13 +160,13 @@ export default function PurchaseView({
     
     console.log("Submitting purchase:", { invoiceId, total, items });
     
-    await addPurchase({
+    const purchaseId = (await addPurchase({
       date,
       invoiceId,
       items,
       total,
       supplierId: selectedSupplier
-    });
+    })) || invoiceId || `PUR_${Date.now()}`;
 
     if (paidAmount > 0) {
         console.log("Adding payment:", { selectedSupplier, paidAmount });
@@ -175,17 +179,19 @@ export default function PurchaseView({
         });
     }
 
-    // Update inventory
-    for (const item of items) {
-        const totalPurchased = (item.carton || 0) * (item.piecesInCarton || 1) + (item.pieces || 0);
-        console.log(`Updating product ${item.id}: adding ${totalPurchased} to inventory`);
-        const productObj = products.find(p => p.id === item.id);
-        if (productObj && updateProduct) {
-          await updateProduct(item.id, {
-            stock: (productObj.stock || 0) + totalPurchased
-          });
-        }
-        await recordStockMovement(item.id, 'PURCHASE', totalPurchased, invoiceId);
+    // Update Fresh pool inventory atomically via Purchase movement
+    const purchaseMovItems = items
+      .filter(item => item.id && !String(item.id).startsWith("unmatched-"))
+      .map(item => ({
+        productId: item.id,
+        quantity: (item.carton || 0) * (item.piecesInCarton || 1) + (item.pieces || 0),
+        unitCost: Number(item.purchasePrice || 0),
+        unitPrice: Number(item.price || 0),
+      }))
+      .filter(m => m.quantity > 0);
+
+    if (purchaseMovItems.length > 0) {
+      await recordPurchaseStock(purchaseMovItems, String(purchaseId), { date });
     }
 
     setItems([]);
@@ -198,19 +204,27 @@ export default function PurchaseView({
   const getLineTotal = (item: any) => (((item.carton || 0) * (item.piecesInCarton || 1) + (item.pieces || 0)) * item.purchasePrice);
   const grandTotal = items.reduce((acc, item) => acc + getLineTotal(item), 0);
 
-  // Delete Action for Purchase Invoice
+  // Delete Action for Purchase Invoice (executes atomic Purchase Return)
   const handleDeletePurchase = (purchase: any) => {
     confirmDelete({
       recordName: `ক্রয় বিল #${purchase.invoiceId || purchase.id.slice(0,6)}`,
       onConfirm: async () => {
         try {
-          // Revert product stocks (record a negative movement)
-          for (const item of purchase.items || []) {
-            const prodId = item.id || item.productId;
-            if (prodId) {
-              const qty = ((Number(item.carton) || 0) * (Number(item.piecesInCarton) || 1) + (Number(item.pieces) || 0));
-              await recordStockMovement(prodId, 'RETURN', -qty, purchase.id);
-            }
+          const returnMovItems = (purchase.items || [])
+            .map((item: any) => {
+              const prodId = item.id || item.productId;
+              const qty = (Number(item.carton) || 0) * (Number(item.piecesInCarton) || 1) + (Number(item.pieces) || 0);
+              return prodId && qty > 0
+                ? { productId: prodId, quantity: qty, unitCost: Number(item.purchasePrice || 0) }
+                : null;
+            })
+            .filter(Boolean) as Array<{ productId: string; quantity: number; unitCost?: number }>;
+
+          if (returnMovItems.length > 0) {
+            await recordPurchaseReturnStock(returnMovItems, purchase.id, {
+              reason: `Purchase deleted/returned (${purchase.invoiceId || purchase.id})`,
+              allowNegativeFresh: true,
+            });
           }
 
           if (removePurchase) {
@@ -288,22 +302,41 @@ export default function PurchaseView({
 
     setIsSaving(true);
     try {
-      // 1. Revert previous stock increase
+      // 1 & 2. Atomically execute Purchase Return for old quantities & Purchase for edited quantities
+      const editMovs: InventoryMovementRequest[] = [];
       for (const oldItem of editingPurchase.items || []) {
         const prodId = oldItem.id || oldItem.productId;
-        if (prodId) {
-          const qty = ((Number(oldItem.carton) || 0) * (Number(oldItem.piecesInCarton) || 1) + (Number(oldItem.pieces) || 0));
-          await recordStockMovement(prodId, 'RETURN', -qty, editingPurchase.id);
+        const qty = (Number(oldItem.carton) || 0) * (Number(oldItem.piecesInCarton) || 1) + (Number(oldItem.pieces) || 0);
+        if (prodId && qty > 0) {
+          editMovs.push({
+            productId: prodId,
+            movementType: "Purchase Return",
+            quantity: qty,
+            referenceType: "purchase_edit_reverse",
+            referenceId: editingPurchase.id,
+            reason: "Purchase invoice edited (previous quantities reversed)",
+            unitCost: Number(oldItem.purchasePrice || 0),
+            allowNegativeFresh: true,
+          });
         }
       }
-
-      // 2. Apply new stock increase
       for (const newItem of editItems) {
         const prodId = newItem.id || newItem.productId;
-        if (prodId) {
-          const qty = ((Number(newItem.carton) || 0) * (Number(newItem.piecesInCarton) || 1) + (Number(newItem.pieces) || 0));
-          await recordStockMovement(prodId, 'PURCHASE', qty, editingPurchase.id);
+        const qty = (Number(newItem.carton) || 0) * (Number(newItem.piecesInCarton) || 1) + (Number(newItem.pieces) || 0);
+        if (prodId && qty > 0) {
+          editMovs.push({
+            productId: prodId,
+            movementType: "Purchase",
+            quantity: qty,
+            referenceType: "purchase_edit",
+            referenceId: editingPurchase.id,
+            unitCost: Number(newItem.purchasePrice || 0),
+            date: editDate,
+          });
         }
+      }
+      if (editMovs.length > 0) {
+        await applyInventoryMovements(editMovs);
       }
 
       // 3. Recalculate bill total

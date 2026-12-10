@@ -113,4 +113,26 @@ export function getGroupColors(groupId: string | undefined | null) {
   return GROUP_COLOR_PRESETS[index];
 }
 
+export function isPendingApprovalRecord(item: any): boolean {
+  if (!item) return false;
+  const status = String(item.status || "").trim().toLowerCase();
+  const approvalStatus = String(item.approvalStatus || "").trim().toLowerCase();
+  const terminalOrNonPending = [
+    "rejected",
+    "cancelled",
+    "reversed",
+    "draft",
+    "open",
+    "settled",
+    "paid",
+    "approved",
+    "posted",
+  ];
+  if (terminalOrNonPending.includes(status) || terminalOrNonPending.includes(approvalStatus)) {
+    return false;
+  }
+  return status === "pending_approval" || approvalStatus === "submitted" || item.approved === false;
+}
+
+
 

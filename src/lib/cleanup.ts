@@ -7,8 +7,8 @@ import toast from "react-hot-toast";
 
 // Increment this version whenever a schema change or major update occurs
 // This will trigger a clean wipe of legacy/stale storage and IndexedDB caches
-export const APP_VERSION = "2.1.0";
-export const BUILD_TIMESTAMP = "2026-06-24T10:25:00Z";
+export const APP_VERSION = "2.2.0";
+export const BUILD_TIMESTAMP = "2026-12-06T03:32:00Z";
 
 export async function performAppStorageCleanup() {
   try {
@@ -26,6 +26,10 @@ export async function performAppStorageCleanup() {
     const preservedPreferences: Record<string, string | null> = {
       app_language: localStorage.getItem("app_language"),
       app_theme: localStorage.getItem("app_theme"),
+      brand_palette: localStorage.getItem("brand-palette"),
+      "brand-palette": localStorage.getItem("brand-palette"),
+      companyId: localStorage.getItem("companyId"),
+      last_manual_backup_date: localStorage.getItem("last_manual_backup_date"),
       cash_safety_threshold: localStorage.getItem("cash_safety_threshold"),
       cash_safety_alert_enabled: localStorage.getItem("cash_safety_alert_enabled"),
       app_custom_logo: localStorage.getItem("app_custom_logo"),

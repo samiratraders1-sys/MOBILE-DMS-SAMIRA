@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { recordStockMovement } from "../lib/inventoryEngine";
-import { MovementType } from "../lib/stockMovement";
+import {
+  recordAssignmentStock,
+  recordPurchaseStock,
+} from "../lib/inventoryEngine";
 import { Plus, X, ShoppingBag, Truck, DollarSign, Trash2, Loader2, Sparkles, Calendar, User, Wallet } from "lucide-react";
 import QuickReceipt from "./QuickReceipt";
 import toast from "react-hot-toast";
@@ -237,16 +239,27 @@ export default function QuickActions({
 
       await addSale(saleRecord);
 
-      // 2. Adjust Product Inventory
-      for (const item of saleTotals.items) {
-        const totalOutput = (Number(item.totalPiecesItem) || 0) + (Number(item.freeQty) || 0);
-        const prodObj = products.find(p => p.id === item.productId);
-        if (prodObj && updateProduct) {
-          await updateProduct(item.productId, {
-            stock: (prodObj.stock || 0) - totalOutput
-          });
-        }
-        await recordStockMovement(item.productId, 'SALES', -totalOutput, "QUICK_SALE_" + Date.now());
+      // 2. Deduct Fresh Pool Inventory atomically via Assignment
+      const quickSaleItems = saleTotals.items
+        .map(item => {
+          const totalOutput = (Number(item.totalPiecesItem) || 0) + (Number(item.freeQty) || 0);
+          const prodObj = products.find(p => p.id === item.productId);
+          return {
+            productId: item.productId,
+            quantity: totalOutput,
+            unitCost: Number(prodObj?.cost || 0),
+            unitPrice: Number(item.rate || prodObj?.price || 0),
+          };
+        })
+        .filter(it => it.quantity > 0);
+
+      if (quickSaleItems.length > 0) {
+        await recordAssignmentStock(quickSaleItems, `QUICK_SALE_${Date.now()}`, "CONSUME_FRESH", {
+          referenceType: "quick_sale",
+          date: saleDate,
+          createdBy: user?.email || "Manager",
+          allowNegativeFresh: true,
+        });
       }
 
       // 3. Track payment
@@ -267,12 +280,7 @@ export default function QuickActions({
         });
       }
 
-      // 4. Update customer outstanding dues if applicable
-      if (saleCustomer && saleTotals.finalDue > 0 && customerObj) {
-        await updateCustomer(saleCustomer, {
-          balance: (customerObj.balance || 0) + saleTotals.finalDue,
-        });
-      }
+      // 4. Customer balance derives read-only from Universal Ledger (sale + payment entries)
 
       toast.success("জরুরি ক্যাশ বিক্রয় সফলভাবে সম্পন্ন হয়েছে!");
       setActiveModal(null);
@@ -397,15 +405,20 @@ export default function QuickActions({
 
       await addPurchase(purchaseRecord);
 
-      // 2. Adjust Product stock
-      for (const item of purchaseTotals.items) {
-        const prodObj = products.find(p => p.id === item.productId);
-        if (prodObj && updateProduct) {
-          await updateProduct(item.productId, {
-            stock: (prodObj.stock || 0) + item.totalPiecesVal
-          });
-        }
-        await recordStockMovement(item.productId, 'PURCHASE', item.totalPiecesVal, "QUICK_PURCHASE_" + Date.now());
+      // 2. Add Fresh Pool stock atomically via Purchase
+      const quickPurchaseItems = purchaseTotals.items
+        .map(item => ({
+          productId: item.productId,
+          quantity: Number(item.totalPiecesVal || 0),
+          unitCost: Number(item.purchasePrice || 0),
+        }))
+        .filter(it => it.quantity > 0);
+
+      if (quickPurchaseItems.length > 0) {
+        await recordPurchaseStock(quickPurchaseItems, invoiceNo, {
+          date: purchaseDate,
+          createdBy: user?.email || "Manager",
+        });
       }
 
       // 3. Track Supplier outstanding/payment log

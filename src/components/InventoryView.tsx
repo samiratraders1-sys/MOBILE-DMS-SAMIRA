@@ -5,8 +5,9 @@ import DataPreviewModal from "./DataPreviewModal";
 import { formatCurrency } from "../lib/utils";
 import toast from "react-hot-toast";
 import MultiSelect from "./MultiSelect";
-import { calculateStock, recordStockMovement } from "../lib/inventoryEngine";
-import { StockMovement, MovementType } from "../lib/stockMovement";
+import { getProductStockPools, recordStockAdjustment } from "../lib/inventoryEngine";
+import { StockMovement } from "../lib/stockMovement";
+import { StockPool } from "../types";
 import { useConfirm } from "../context/ConfirmContext";
 
 interface InventoryProps {
@@ -19,6 +20,7 @@ interface InventoryProps {
   purchases: any[];
   sales?: any[];
   damageInventory?: any[];
+  stockMovements?: any[];
   role?: string;
   stockAdjustments?: {
     data: any[];
@@ -29,7 +31,7 @@ interface InventoryProps {
   user?: any;
 }
 
-export default function InventoryView({ products, add, update, remove, suppliers, summaries, purchases, sales = [], damageInventory = [], role, stockAdjustments, user }: InventoryProps) {
+export default function InventoryView({ products, add, update, remove, suppliers, summaries, purchases, sales = [], damageInventory = [], stockMovements = [], role, stockAdjustments, user }: InventoryProps) {
   const [showAdd, setShowAdd] = useState(false);
   const [showBulk, setShowBulk] = useState(false);
   const [bulkText, setBulkText] = useState("");
@@ -42,7 +44,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
   const [forecasts, setForecasts] = useState<Record<string, number>>({});
   const [loadingForecast, setLoadingForecast] = useState<Record<string, boolean>>({});
   const [isSubmittingForm, setIsSubmittingForm] = useState(false);
-  const [stockTypeFilter, setStockTypeFilter] = useState<"ALL" | "FRESH" | "DAMAGE">("ALL");
+  const [stockTypeFilter, setStockTypeFilter] = useState<"ALL" | "FRESH" | "RESERVED" | "DAMAGE" | "CLAIM" | "SUBDB">("ALL");
 
   const damageStockMap = useMemo(() => {
     const map: Record<string, number> = {};
@@ -55,17 +57,17 @@ export default function InventoryView({ products, add, update, remove, suppliers
     return map;
   }, [damageInventory]);
 
-  // Inline Editing States
+  // Inline Editing States (Price & Cost only — manual stock editing is forbidden by ERP architecture)
   const [inlineEditId, setInlineEditId] = useState<string | null>(null);
   
   // Stock Adjustment States
   const [adjustProduct, setAdjustProduct] = useState<any | null>(null);
+  const [adjustPool, setAdjustPool] = useState<StockPool>("Fresh");
   const [adjustNewStock, setAdjustNewStock] = useState<string>("");
   const [adjustReason, setAdjustReason] = useState<string>("গোনা ভুল হয়েছিল (Count Correction)");
   const [adjustCustomReason, setAdjustCustomReason] = useState<string>("");
   const [isSavingAdjustment, setIsSavingAdjustment] = useState<boolean>(false);
   const [showAuditLog, setShowAuditLog] = useState<boolean>(false);
-  const [inlineStock, setInlineStock] = useState<number>(0);
   const [inlinePrice, setInlinePrice] = useState<number>(0);
   const [inlineCost, setInlineCost] = useState<number>(0);
   const [isSavingInline, setIsSavingInline] = useState(false);
@@ -179,34 +181,13 @@ export default function InventoryView({ products, add, update, remove, suppliers
   const handleInlineSave = async (id: string) => {
     setIsSavingInline(true);
     try {
-      const origProduct = products.find(p => p.id === id);
-      const prevStock = origProduct ? Number(origProduct.stock) || 0 : 0;
-      const nextStock = Number(inlineStock);
-
       await update(id, {
         price: Number(inlinePrice),
-        cost: Number(inlineCost),
-        stock: nextStock
+        cost: Number(inlineCost)
       });
 
-      if (prevStock !== nextStock) {
-        if (stockAdjustments && stockAdjustments.add) {
-          await stockAdjustments.add({
-            productId: id,
-            productName: origProduct?.name || "N/A",
-            sku: origProduct?.sku || "N/A",
-            previousStock: prevStock,
-            newStock: nextStock,
-            quantityChanged: nextStock - prevStock,
-            reason: "ইনলাইন এডিট সমন্বয় (Inline Edit Adjustment)",
-            date: new Date().toISOString(),
-            user: user?.email || "Unknown"
-          });
-        }
-        await recordStockMovement(id, 'ADJUSTMENT', nextStock - prevStock, id);
-      }
-
       setInlineEditId(null);
+      toast.success("মূল্য সফলভাবে আপডেট হয়েছে");
     } catch (error) {
       console.error("Inline save error: ", error);
       toast.error("ইনলাইন এডিট সফল হয়নি");
@@ -239,45 +220,55 @@ export default function InventoryView({ products, add, update, remove, suppliers
   const categories = useMemo(() => [...new Set(products.map(p => p.category || "General"))], [products]);
 
   const filtered = products.filter(p => {
+    const pools = getProductStockPools(p);
     const matchesSearch = (p.name.toLowerCase().includes(search.toLowerCase()) || 
       (p.sku && p.sku.toLowerCase().includes(search.toLowerCase())));
     
     const matchesCategory = (selectedCategories.length === 0 || 
-        (selectedCategories.includes('LOW_STOCK') && (p.stock || 0) <= (p.minStockLevel || 5)) ||
+        (selectedCategories.includes('LOW_STOCK') && pools.Fresh <= (p.minStockLevel || 5)) ||
         selectedCategories.includes(p.category || "General")
     );
     
     const matchesSupplier = (selectedSuppliers.length === 0 || selectedSuppliers.includes(p.supplierId || ""));
 
-    const damageQty = damageStockMap[p.id] || 0;
+    const damageQty = p.damageStock !== undefined ? pools.Damage : (damageStockMap[p.id] || 0);
     const matchesStockType = stockTypeFilter === "ALL" ||
-      (stockTypeFilter === "FRESH" && (p.stock || 0) > 0) ||
-      (stockTypeFilter === "DAMAGE" && damageQty > 0);
+      (stockTypeFilter === "FRESH" && pools.Fresh > 0) ||
+      (stockTypeFilter === "RESERVED" && pools.Reserved > 0) ||
+      (stockTypeFilter === "DAMAGE" && damageQty > 0) ||
+      (stockTypeFilter === "CLAIM" && pools.Claim > 0) ||
+      (stockTypeFilter === "SUBDB" && pools.SubDB > 0);
 
     return matchesSearch && matchesCategory && matchesSupplier && matchesStockType;
   });
 
   const movements = useMemo(() => {
-      const pMovements: StockMovement[] = purchases.map(p => ({
-          id: p.id,
-          productId: p.productId,
-          type: 'PURCHASE',
-          quantity: Number(p.quantity) || 0,
-          referenceId: p.id,
-          date: p.date,
-          timestamp: Date.parse(p.date) || 0
-      }));
-      const aMovements: StockMovement[] = (stockAdjustments?.data || []).map(a => ({
-          id: a.id,
-          productId: a.productId,
-          type: 'ADJUSTMENT',
-          quantity: Number(a.quantityChanged) || 0,
-          referenceId: a.id,
-          date: a.date,
-          timestamp: Date.parse(a.date) || 0
-      }));
-      return [...pMovements, ...aMovements];
-  }, [purchases, stockAdjustments]);
+    if (stockMovements && stockMovements.length > 0) {
+      return stockMovements as StockMovement[];
+    }
+    const pMovements: StockMovement[] = purchases.map(p => ({
+      id: p.id,
+      productId: p.productId,
+      type: 'Purchase',
+      stockType: 'Fresh',
+      quantity: Number(p.quantity) || 0,
+      referenceId: p.id,
+      date: p.date,
+      timestamp: Date.parse(p.date) || 0
+    }));
+    const aMovements: StockMovement[] = (stockAdjustments?.data || []).map(a => ({
+      id: a.id,
+      productId: a.productId,
+      type: 'Adjustment',
+      stockType: a.stockType || 'Fresh',
+      quantity: Number(a.quantityChanged) || 0,
+      referenceId: a.id,
+      reason: a.reason,
+      date: a.date,
+      timestamp: Date.parse(a.date) || 0
+    }));
+    return [...pMovements, ...aMovements];
+  }, [stockMovements, purchases, stockAdjustments]);
 
   // Calculate total values
   const totalValue = filtered.reduce((acc, p) => {
@@ -367,7 +358,8 @@ export default function InventoryView({ products, add, update, remove, suppliers
     if (isSubmittingForm) return;
     setIsSubmittingForm(true);
     const formData = new FormData(e.currentTarget);
-    const product = {
+    const openingStock = Math.max(0, Number(formData.get("stock") || 0));
+    const productMetadata = {
       name: formData.get("name") as string,
       description: formData.get("description") as string || "",
       sku: (formData.get("sku") as string || "").trim(),
@@ -376,7 +368,6 @@ export default function InventoryView({ products, add, update, remove, suppliers
       company: formData.get("company") as string || "",
       price: Number(formData.get("price")),
       cost: Number(formData.get("cost")),
-      stock: Number(formData.get("stock")),
       cartoonSize: Number(formData.get("cartoonSize") || 1),
       cartonMarginSubDB: Number(formData.get("cartonMarginSubDB") || 0),
       supplierId: formData.get("supplierId") as string,
@@ -387,10 +378,10 @@ export default function InventoryView({ products, add, update, remove, suppliers
       status: formData.get("status") as string || "Active"
     };
 
-    if (product.sku && product.sku !== "") {
-      const exists = products.find(p => p.sku && p.sku.toLowerCase() === product.sku.toLowerCase() && p.id !== editingId);
+    if (productMetadata.sku && productMetadata.sku !== "") {
+      const exists = products.find(p => p.sku && p.sku.toLowerCase() === productMetadata.sku.toLowerCase() && p.id !== editingId);
       if (exists) {
-        toast.error(`এই SKU বা প্রোডাক্ট কোডটি (${product.sku}) ইতিমধ্যে "${exists.name}" পণ্যের জন্য ব্যবহৃত হচ্ছে!`);
+        toast.error(`এই SKU বা প্রোডাক্ট কোডটি (${productMetadata.sku}) ইতিমধ্যে "${exists.name}" পণ্যের জন্য ব্যবহৃত হচ্ছে!`);
         setIsSubmittingForm(false);
         return;
       }
@@ -398,65 +389,43 @@ export default function InventoryView({ products, add, update, remove, suppliers
     
     try {
       if (editingId) {
-        const origProduct = products.find(p => p.id === editingId);
-        const prevStock = origProduct ? Number(origProduct.stock) || 0 : 0;
-        const nextStock = Number(product.stock);
-
-        await update(editingId, product);
-
-        if (prevStock !== nextStock) {
-          if (stockAdjustments && stockAdjustments.add) {
-            await stockAdjustments.add({
-              productId: editingId,
-              productName: product.name || "N/A",
-              sku: product.sku || "N/A",
-              previousStock: prevStock,
-              newStock: nextStock,
-              quantityChanged: nextStock - prevStock,
-              reason: "পণ্যের বিবরণী পরিবর্তন (Product Details Edited)",
-              date: new Date().toISOString(),
-              user: user?.email || "Unknown"
-            });
-          }
-          await recordStockMovement(origProduct.id, 'ADJUSTMENT', nextStock - prevStock, editingId);
-        }
+        // Strict ERP rule: product edit only modifies metadata/pricing, NEVER overwrites stock pools.
+        await update(editingId, productMetadata);
         setEditingId(null);
-        toast.success("পণ্য বিবরণী সফলভাবে আপডেট হয়েছে!");
+        toast.success("পণ্য বিবরণী সফলভাবে আপডেট হয়েছে! (স্টক পরিবর্তনের জন্য Stock Adjustment ব্যবহার করুন)");
       } else {
         const newId = await add({
-            name: product.name,
-            description: product.description,
-            sku: product.sku,
-            barcode: product.barcode,
-            brand: product.brand,
-            company: product.company,
-            price: product.price,
-            cost: product.cost,
-            stock: product.stock,
-            cartoonSize: product.cartoonSize,
-            cartonMarginSubDB: product.cartonMarginSubDB,
-            supplierId: product.supplierId,
-            unit: product.unit,
-            category: product.category,
-            expiryDate: product.expiryDate,
-            minStockLevel: product.minStockLevel,
-            status: product.status
+          ...productMetadata,
+          stock: 0,
+          freshStock: 0,
+          reservedStock: 0,
+          damageStock: 0,
+          claimStock: 0,
+          subDbStock: 0
         });
-        if (newId && product.stock > 0) {
+        if (newId && openingStock > 0) {
+          await recordStockAdjustment({
+            productId: newId,
+            stockType: "Fresh",
+            quantityDelta: openingStock,
+            reason: "নতুন পণ্য প্রারম্ভিক মজুদ (New Product Opening Stock)",
+            referenceId: newId,
+            createdBy: user?.email || "Unknown"
+          });
           if (stockAdjustments && stockAdjustments.add) {
             await stockAdjustments.add({
               productId: newId,
-              productName: product.name || "N/A",
-              sku: product.sku || "N/A",
+              productName: productMetadata.name || "N/A",
+              sku: productMetadata.sku || "N/A",
+              stockType: "Fresh",
               previousStock: 0,
-              newStock: product.stock,
-              quantityChanged: product.stock,
+              newStock: openingStock,
+              quantityChanged: openingStock,
               reason: "নতুন পণ্য প্রারম্ভিক মজুদ (New Product Opening Stock)",
               date: new Date().toISOString(),
               user: user?.email || "Unknown"
             });
           }
-          await recordStockMovement(newId, 'OPENING', product.stock, newId);
         }
         toast.success("নতুন পণ্য সফলভাবে তৈরি হয়েছে!");
       }
@@ -560,41 +529,23 @@ export default function InventoryView({ products, add, update, remove, suppliers
         // Check if SKU is empty but check name, or if SKU is set check SKU
         const existing = products.find(p => (sku && p.sku && p.sku.toLowerCase() === sku.toLowerCase()) || p.name.trim().toLowerCase() === name.toLowerCase());
 
-        const productData = {
+        const productMetadata = {
           name,
           sku,
           category,
-          stock,
           price,
           cost,
           cartoonSize,
           unit,
           supplierId: foundSupplierId || existing?.supplierId || "",
-          minStockLevel: 5
+          minStockLevel: existing?.minStockLevel ?? 5
         };
 
         try {
           if (existing) {
-            const prevStock = Number(existing.stock) || 0;
-            await update(existing.id, { ...existing, ...productData });
-            if (prevStock !== stock) {
-              if (stockAdjustments && stockAdjustments.add) {
-                await stockAdjustments.add({
-                  productId: existing.id,
-                  productName: name,
-                  sku: sku,
-                  previousStock: prevStock,
-                  newStock: stock,
-                  quantityChanged: stock - prevStock,
-                  reason: "বাল্ক আপলোড স্টক আপডেট (Bulk Upload Stock Update)",
-                  date: new Date().toISOString(),
-                  user: user?.email || "Unknown"
-                });
-              }
-              await recordStockMovement(existing.id, 'ADJUSTMENT', stock - prevStock, existing.id);
-            }
+            await update(existing.id, productMetadata);
             updated++;
-            details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - স্টক: ${stock}`);
+            details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - তথ্য ও মূল্য আপডেট (স্টক অপরিবর্তিত)`);
           } else {
             // Check if SKU is duplicated across existing list
             if (sku) {
@@ -606,14 +557,31 @@ export default function InventoryView({ products, add, update, remove, suppliers
               }
             }
             
-            const newId = await add(productData);
+            const newId = await add({
+              ...productMetadata,
+              stock: 0,
+              freshStock: 0,
+              reservedStock: 0,
+              damageStock: 0,
+              claimStock: 0,
+              subDbStock: 0
+            });
             if (newId) {
               if (stock > 0) {
+                await recordStockAdjustment({
+                  productId: newId,
+                  stockType: "Fresh",
+                  quantityDelta: stock,
+                  reason: "বাল্ক আপলোড নতুন পণ্য (Bulk Upload New Product)",
+                  referenceId: newId,
+                  createdBy: user?.email || "Unknown"
+                });
                 if (stockAdjustments && stockAdjustments.add) {
                   await stockAdjustments.add({
                     productId: newId,
                     productName: name,
                     sku: sku,
+                    stockType: "Fresh",
                     previousStock: 0,
                     newStock: stock,
                     quantityChanged: stock,
@@ -622,7 +590,6 @@ export default function InventoryView({ products, add, update, remove, suppliers
                     user: user?.email || "Unknown"
                   });
                 }
-                await recordStockMovement(newId, 'OPENING', stock, newId);
               }
               created++;
               details.push(`[NEW] ${name} (SKU: ${sku || 'N/A'}) - নতুন পণ্য সফলভাবে যুক্ত হয়েছে।`);
@@ -726,41 +693,23 @@ export default function InventoryView({ products, add, update, remove, suppliers
         // Check if SKU exists or name matches
         const existing = products.find(p => (sku && p.sku && p.sku.toLowerCase() === sku.toLowerCase()) || p.name.trim().toLowerCase() === name.toLowerCase());
 
-        const productData = {
+        const productMetadata = {
           name,
           sku,
           category,
-          stock,
           price,
           cost,
           cartoonSize,
           unit,
           supplierId: foundSupplierId || existing?.supplierId || "",
-          minStockLevel: 5
+          minStockLevel: existing?.minStockLevel ?? 5
         };
 
         try {
           if (existing) {
-            const prevStock = Number(existing.stock) || 0;
-            await update(existing.id, { ...existing, ...productData });
-            if (prevStock !== stock) {
-              if (stockAdjustments && stockAdjustments.add) {
-                await stockAdjustments.add({
-                  productId: existing.id,
-                  productName: name,
-                  sku: sku,
-                  previousStock: prevStock,
-                  newStock: stock,
-                  quantityChanged: stock - prevStock,
-                  reason: "জেসন বাল্ক আপলোড স্টক আপডেট (JSON Bulk Stock Update)",
-                  date: new Date().toISOString(),
-                  user: user?.email || "Unknown"
-                });
-              }
-              await recordStockMovement(existing.id, 'ADJUSTMENT', stock - prevStock, existing.id);
-            }
+            await update(existing.id, productMetadata);
             updated++;
-            details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - স্টক: ${stock}`);
+            details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - তথ্য ও মূল্য আপডেট (স্টক অপরিবর্তিত)`);
           } else {
             // Check if SKU is duplicated across existing list
             if (sku) {
@@ -772,14 +721,31 @@ export default function InventoryView({ products, add, update, remove, suppliers
               }
             }
             
-            const newId = await add(productData);
+            const newId = await add({
+              ...productMetadata,
+              stock: 0,
+              freshStock: 0,
+              reservedStock: 0,
+              damageStock: 0,
+              claimStock: 0,
+              subDbStock: 0
+            });
             if (newId) {
               if (stock > 0) {
+                await recordStockAdjustment({
+                  productId: newId,
+                  stockType: "Fresh",
+                  quantityDelta: stock,
+                  reason: "জেসন বাল্ক আপলোড নতুন পণ্য (JSON Bulk New Product)",
+                  referenceId: newId,
+                  createdBy: user?.email || "Unknown"
+                });
                 if (stockAdjustments && stockAdjustments.add) {
                   await stockAdjustments.add({
                     productId: newId,
                     productName: name,
                     sku: sku,
+                    stockType: "Fresh",
                     previousStock: 0,
                     newStock: stock,
                     quantityChanged: stock,
@@ -788,7 +754,6 @@ export default function InventoryView({ products, add, update, remove, suppliers
                     user: user?.email || "Unknown"
                   });
                 }
-                await recordStockMovement(newId, 'OPENING', stock, newId);
               }
               created++;
               details.push(`[NEW] ${name} (SKU: ${sku || 'N/A'}) - নতুন পণ্য সফলভাবে যুক্ত হয়েছে।`);
@@ -973,12 +938,16 @@ export default function InventoryView({ products, add, update, remove, suppliers
         return;
       }
 
-      const prevStock = p.stock || 0;
+      const prevStock = getProductStockPools(p).Fresh;
       const nextStock = prevStock + qty;
 
-      await update(simulatedProductId, {
-        ...p,
-        stock: nextStock
+      await recordStockAdjustment({
+        productId: simulatedProductId,
+        stockType: "Fresh",
+        quantityDelta: qty,
+        reason: "QR স্ক্যান স্টক রিকুইজিশন (QR Scan Stock Replenishment)",
+        referenceId: simulatedProductId,
+        createdBy: user?.email || "Unknown"
       });
 
       if (stockAdjustments && stockAdjustments.add) {
@@ -986,6 +955,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
           productId: simulatedProductId,
           productName: p.name || "N/A",
           sku: p.sku || "N/A",
+          stockType: "Fresh",
           previousStock: prevStock,
           newStock: nextStock,
           quantityChanged: qty,
@@ -994,7 +964,6 @@ export default function InventoryView({ products, add, update, remove, suppliers
           user: user?.email || "Unknown"
         });
       }
-      await recordStockMovement(simulatedProductId, 'ADJUSTMENT', qty, simulatedProductId);
 
       toast.success(`কিউআর স্ক্যান সিমুলেশন সফল! ${p.name} পণ্যের স্টক ${qty} পিস বৃদ্ধি করা হয়েছে। নতুন স্টক: ${nextStock}`);
       setShowQRReplenish(false);
@@ -1139,41 +1108,23 @@ export default function InventoryView({ products, add, update, remove, suppliers
          // Check if exists
          const existing = products.find(p => (sku && p.sku && p.sku.toLowerCase() === sku.toLowerCase()) || p.name.trim().toLowerCase() === name.toLowerCase());
 
-         const productData = {
+         const productMetadata = {
            name,
            sku,
            category,
-           stock,
            price,
            cost,
            cartoonSize,
            unit,
            supplierId: foundSupplierId || existing?.supplierId || "",
-           minStockLevel: 5
+           minStockLevel: existing?.minStockLevel ?? 5
          };
 
          try {
            if (existing) {
-               const prevStock = Number(existing.stock) || 0;
-               await update(existing.id, { ...existing, ...productData });
-               if (prevStock !== stock) {
-                   if (stockAdjustments && stockAdjustments.add) {
-                       await stockAdjustments.add({
-                           productId: existing.id,
-                           productName: name,
-                           sku: sku,
-                           previousStock: prevStock,
-                           newStock: stock,
-                           quantityChanged: stock - prevStock,
-                           reason: "ফাইল ইম্পোর্ট স্টক আপডেট (File Import Stock Update)",
-                           date: new Date().toISOString(),
-                           user: user?.email || "Unknown"
-                       });
-                   }
-                   await recordStockMovement(existing.id, 'ADJUSTMENT', stock - prevStock, existing.id);
-               }
+               await update(existing.id, productMetadata);
                updated++;
-               details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - স্টক: ${stock}`);
+               details.push(`[UPDATE] ${name} (SKU: ${sku || 'N/A'}) - তথ্য ও মূল্য আপডেট (স্টক অপরিবর্তিত)`);
            } else {
                // Check if SKU is duplicated in products list
                if (sku) {
@@ -1185,11 +1136,40 @@ export default function InventoryView({ products, add, update, remove, suppliers
                  }
                }
 
-               const newId = await add(productData);
+               const newId = await add({
+                 ...productMetadata,
+                 stock: 0,
+                 freshStock: 0,
+                 reservedStock: 0,
+                 damageStock: 0,
+                 claimStock: 0,
+                 subDbStock: 0
+               });
                if (newId) {
                    newIds.push(newId);
-                   if (productData.stock > 0) {
-                      await recordStockMovement(newId, 'OPENING', productData.stock, newId);
+                   if (stock > 0) {
+                      await recordStockAdjustment({
+                        productId: newId,
+                        stockType: "Fresh",
+                        quantityDelta: stock,
+                        reason: "ফাইল ইম্পোর্ট প্রারম্ভিক মজুদ (File Import Opening Stock)",
+                        referenceId: newId,
+                        createdBy: user?.email || "Unknown"
+                      });
+                      if (stockAdjustments && stockAdjustments.add) {
+                        await stockAdjustments.add({
+                          productId: newId,
+                          productName: name,
+                          sku: sku,
+                          stockType: "Fresh",
+                          previousStock: 0,
+                          newStock: stock,
+                          quantityChanged: stock,
+                          reason: "ফাইল ইম্পোর্ট প্রারম্ভিক মজুদ (File Import Opening Stock)",
+                          date: new Date().toISOString(),
+                          user: user?.email || "Unknown"
+                        });
+                      }
                    }
                    created++;
                    details.push(`[NEW] ${name} (SKU: ${sku || 'N/A'}) - নতুন পণ্য যুক্ত করা হয়েছে।`);
@@ -1411,7 +1391,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
           placeholder="সকল সাপ্লায়ার"
           className="w-full sm:w-52 shrink-0"
         />
-        <div className="flex bg-gray-100 p-1 rounded-xl gap-1 shrink-0 border border-gray-200">
+        <div className="flex flex-wrap bg-gray-100 p-1 rounded-xl gap-1 shrink-0 border border-gray-200">
           <button
             onClick={() => setStockTypeFilter("ALL")}
             className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "ALL" ? "bg-slate-900 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
@@ -1422,13 +1402,31 @@ export default function InventoryView({ products, add, update, remove, suppliers
             onClick={() => setStockTypeFilter("FRESH")}
             className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "FRESH" ? "bg-emerald-600 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
           >
-            ফ্রেশ পণ্য
+            ফ্রেশ
+          </button>
+          <button
+            onClick={() => setStockTypeFilter("RESERVED")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "RESERVED" ? "bg-amber-600 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            রিজার্ভড
           </button>
           <button
             onClick={() => setStockTypeFilter("DAMAGE")}
             className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "DAMAGE" ? "bg-rose-600 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
           >
-            ড্যামেজ পণ্য
+            ড্যামেজ
+          </button>
+          <button
+            onClick={() => setStockTypeFilter("CLAIM")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "CLAIM" ? "bg-indigo-600 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            ক্লেইম
+          </button>
+          <button
+            onClick={() => setStockTypeFilter("SUBDB")}
+            className={`px-3 py-1.5 rounded-lg text-xs font-black transition-all ${stockTypeFilter === "SUBDB" ? "bg-cyan-600 text-white shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            SubDB
           </button>
         </div>
 
@@ -1675,41 +1673,51 @@ export default function InventoryView({ products, add, update, remove, suppliers
                   {(isExpired || isNearingExpiry) && <span className="ml-2 text-xs">({isExpired ? "মেয়াদ শেষ" : "মেয়াদ শেষ হবে"})</span>}
                 </td>
                 <td className="px-6 py-4 text-center">
-                  {p.id === inlineEditId && role !== "sr" ? (
-                    <div className="flex items-center justify-center gap-1">
-                      <input 
-                        type="number" 
-                        step="any"
-                        value={inlineStock} 
-                        onChange={(e) => setInlineStock(Number(e.target.value))}
-                        className="w-20 px-2 py-1 border border-gray-300 rounded-lg text-sm text-gray-950 font-mono focus:outline-none focus:ring-1 focus:ring-black bg-white"
-                        autoFocus
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') handleInlineSave(p.id);
-                          if (e.key === 'Escape') setInlineEditId(null);
-                        }}
-                      />
-                      <span className="text-xs text-gray-400">{p.unit || "pcs"}</span>
-                    </div>
-                  ) : (
-                    <div 
-                      onDoubleClick={() => {
-                        if (role === "sr") return;
-                        setInlineEditId(p.id);
-                        setInlineStock(p.stock !== undefined ? p.stock : 0);
-                        setInlinePrice(p.price);
-                        setInlineCost(p.cost || 0);
-                      }}
-                      className={`${(p.stock !== undefined ? p.stock : 0) <= (p.minStockLevel || 5) ? "text-red-500 font-bold" : "text-gray-900 font-extrabold"} ${role === "sr" ? "" : "cursor-pointer border-b border-dashed border-gray-300 hover:border-black"} select-none inline-block`}
-                      title={role === "sr" ? "" : "ডাবল ক্লিক করে ইনলাইন এডিট করুন"}
-                    >
-                      {p.stock !== undefined ? p.stock : 0} {p.unit || "pcs"}
-                    </div>
-                  )}
+                  {(() => {
+                    const pools = getProductStockPools(p);
+                    return (
+                      <div className="flex flex-col items-center gap-1">
+                        <div
+                          onDoubleClick={() => {
+                            if (role === "sr") return;
+                            setAdjustProduct(p);
+                            setAdjustPool("Fresh");
+                            setAdjustNewStock(String(pools.Fresh));
+                            setAdjustReason("গোনা ভুল হয়েছিল (Count Correction)");
+                            setAdjustCustomReason("");
+                          }}
+                          className={`${pools.Fresh <= (p.minStockLevel || 5) ? "text-red-500 font-bold" : "text-gray-900 font-extrabold"} ${role === "sr" ? "" : "cursor-pointer border-b border-dashed border-gray-300 hover:border-black"} select-none inline-block`}
+                          title={role === "sr" ? "" : "সরাসরি স্টক এডিট বন্ধ — সমন্বয়ের জন্য ডাবল ক্লিক করে Stock Adjustment ব্যবহার করুন"}
+                        >
+                          {pools.Fresh} {p.unit || "pcs"}
+                        </div>
+                        {(pools.Reserved > 0 || pools.Claim > 0 || pools.SubDB > 0) && (
+                          <div className="flex flex-wrap justify-center gap-1 text-[10px] font-bold">
+                            {pools.Reserved > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-100">
+                                Res: {pools.Reserved}
+                              </span>
+                            )}
+                            {pools.Claim > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-100">
+                                Claim: {pools.Claim}
+                              </span>
+                            )}
+                            {pools.SubDB > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-cyan-50 text-cyan-700 border border-cyan-100">
+                                SubDB: {pools.SubDB}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </td>
                 <td className="px-6 py-4 text-center whitespace-nowrap">
                   {(() => {
-                    const dQty = damageStockMap[p.id] || 0;
+                    const pools = getProductStockPools(p);
+                    const dQty = p.damageStock !== undefined ? pools.Damage : (damageStockMap[p.id] || 0);
                     return dQty > 0 ? (
                       <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-black bg-rose-50 text-rose-700 border border-rose-100 font-mono">
                         {dQty} {p.unit || "pcs"}
@@ -1740,12 +1748,11 @@ export default function InventoryView({ products, add, update, remove, suppliers
                       onDoubleClick={() => {
                         if (role === "sr") return;
                         setInlineEditId(p.id);
-                        setInlineStock(p.stock);
                         setInlinePrice(p.price);
                         setInlineCost(p.cost || 0);
                       }}
                       className={`${role === "sr" ? "" : "cursor-pointer border-b border-dashed border-gray-300 hover:border-black"} select-none inline-block`}
-                      title={role === "sr" ? "" : "ডাবল ক্লিক করে ইনলাইন এডিট করুন"}
+                      title={role === "sr" ? "" : "ডাবল ক্লিক করে বিক্রয় মূল্য ইনলাইন এডিট করুন"}
                     >
                       {new Intl.NumberFormat("bn-BD", { style: "currency", currency: "BDT" }).format(p.price)}
                     </div>
@@ -1772,12 +1779,11 @@ export default function InventoryView({ products, add, update, remove, suppliers
                       onDoubleClick={() => {
                         if (role === "sr") return;
                         setInlineEditId(p.id);
-                        setInlineStock(p.stock);
                         setInlinePrice(p.price);
                         setInlineCost(p.cost || 0);
                       }}
                       className={`${role === "sr" ? "" : "cursor-pointer border-b border-dashed border-gray-300 hover:border-black"} select-none inline-block`}
-                      title={role === "sr" ? "" : "ডাবল ক্লিক করে ইনলাইন এডিট করুন"}
+                      title={role === "sr" ? "" : "ডাবল ক্লিক করে কেনা দাম ইনলাইন এডিট করুন"}
                     >
                       {new Intl.NumberFormat("bn-BD", { style: "currency", currency: "BDT" }).format(p.cost || 0)}
                     </div>
@@ -1829,12 +1835,13 @@ export default function InventoryView({ products, add, update, remove, suppliers
                           <button 
                             onClick={() => {
                               setAdjustProduct(p);
-                              setAdjustNewStock(p.stock.toString());
+                              setAdjustPool("Fresh");
+                              setAdjustNewStock(String(getProductStockPools(p).Fresh));
                               setAdjustReason("গোনা ভুল হয়েছিল (Count Correction)");
                               setAdjustCustomReason("");
                             }}
                             className="p-2 text-amber-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg"
-                            title="স্টক সমন্বয় (Direct Stock Adjustment)"
+                            title="স্টক সমন্বয় (Audited Stock Adjustment)"
                           >
                             <RefreshCw className="w-4 h-4" />
                           </button>
@@ -1849,12 +1856,11 @@ export default function InventoryView({ products, add, update, remove, suppliers
                           <button 
                             onClick={() => {
                               setInlineEditId(p.id);
-                              setInlineStock(p.stock);
                               setInlinePrice(p.price);
                               setInlineCost(p.cost || 0);
                             }}
                             className="p-2 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded-lg animate-pulse"
-                            title="ইনলাইন এডিট করুন"
+                            title="মূল্য ইনলাইন এডিট করুন"
                           >
                             <Edit2 className="w-4 h-4" />
                           </button>
@@ -2000,8 +2006,29 @@ export default function InventoryView({ products, add, update, remove, suppliers
                   <h4 className="text-sm font-semibold text-blue-600 uppercase tracking-wider mb-3">৪. স্টক ও পরিমাপ (Stock & Alerts)</h4>
                   <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                     <div>
-                      <label className="block text-xs font-bold text-gray-700 mb-1">বর্তমান স্টক *</label>
-                      <input type="number" step="any" name="stock" defaultValue={editingProduct?.stock || 0} required placeholder="0" className="w-full border rounded-xl p-2.5 text-sm bg-gray-50 focus:bg-white focus:ring-1 focus:ring-blue-500 outline-none transition" />
+                      <label className="block text-xs font-bold text-gray-700 mb-1">
+                        {editingId ? "বর্তমান ফ্রেশ স্টক (শুধুমাত্র পাঠযোগ্য)" : "প্রারম্ভিক স্টক (Opening Stock)"}
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        name="stock"
+                        defaultValue={editingProduct ? getProductStockPools(editingProduct).Fresh : 0}
+                        readOnly={Boolean(editingId)}
+                        disabled={Boolean(editingId)}
+                        required={!editingId}
+                        placeholder="0"
+                        className={`w-full border rounded-xl p-2.5 text-sm outline-none transition ${
+                          editingId
+                            ? "bg-gray-100 text-gray-500 cursor-not-allowed"
+                            : "bg-gray-50 focus:bg-white focus:ring-1 focus:ring-blue-500"
+                        }`}
+                      />
+                      {editingId && (
+                        <p className="text-[10px] text-amber-700 font-semibold mt-1">
+                          সরাসরি স্টক এডিট নিষ্ক্রিয় — Stock Adjustment ব্যবহার করুন
+                        </p>
+                      )}
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-gray-700 mb-1">পরিমাপ একক (Unit)</label>
@@ -2221,11 +2248,35 @@ export default function InventoryView({ products, add, update, remove, suppliers
                   </thead>
                   <tbody className="divide-y divide-gray-100">
                     {(() => {
+                      const canonicalHistory = (stockMovements || [])
+                        .filter((m: any) => m.productId === selectedProductForHistory.id)
+                        .map((m: any) => ({
+                          date: m.date,
+                          type: m.type || "Adjustment",
+                          pool: m.stockType || (m.isDamage ? "Damage" : "Fresh"),
+                          qty: Number(m.quantity) || 0,
+                          badge:
+                            m.type === "Purchase" || m.type === "Fresh Return" || m.type === "SubDB Return"
+                              ? "bg-blue-50 text-blue-700"
+                              : m.type === "Damage Return" || m.type === "Supplier Return"
+                              ? "bg-rose-50 text-rose-700"
+                              : m.type === "Adjustment"
+                              ? "bg-amber-50 text-amber-700"
+                              : "bg-emerald-50 text-emerald-700",
+                          meta: [
+                            m.stockType ? `Pool: ${m.stockType}` : "",
+                            m.fromPool && m.toPool ? `${m.fromPool} → ${m.toPool}` : "",
+                            m.reason || (m.referenceId ? `Ref: ${m.referenceId}` : "")
+                          ]
+                            .filter(Boolean)
+                            .join(" • ")
+                        }));
+
                       const purchaseHistory = purchases
                         .filter(p => p.productId === selectedProductForHistory.id)
                         .map(p => ({
                           date: p.date,
-                          type: "ক্রয় (Purchase)",
+                          type: "Purchase",
                           qty: Number(p.quantity) || 0,
                           badge: "bg-blue-50 text-blue-700",
                           meta: `সাপ্লায়ার: ${suppliers.find(s => s.id === p.supplierId)?.name || "N/A"}`
@@ -2236,7 +2287,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
                           .filter((i: any) => i.productId === selectedProductForHistory.id)
                           .map((i: any) => ({
                             date: s.date,
-                            type: "বিক্রয় (Sale / Settlement)",
+                            type: "Assignment",
                             qty: -(Number(i.totalPieces) || 0),
                             badge: "bg-green-50 text-green-700",
                             meta: `রুট: ${s.routeId || "N/A"}`
@@ -2247,14 +2298,16 @@ export default function InventoryView({ products, add, update, remove, suppliers
                         .filter(a => a.productId === selectedProductForHistory.id)
                         .map(a => ({
                           date: a.date,
-                          type: `সমন্বয়: ${a.reason}`,
+                          type: `Adjustment: ${a.reason}`,
                           qty: Number(a.quantityChanged) || 0,
                           badge: "bg-amber-50 text-amber-700",
                           meta: `ইউজার: ${a.user}`
                         }));
 
-                      const allHistory = [...purchaseHistory, ...salesHistory, ...adjustmentHistory]
-                        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+                      const allHistory = (canonicalHistory.length > 0
+                        ? canonicalHistory
+                        : [...purchaseHistory, ...salesHistory, ...adjustmentHistory]
+                      ).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
                       if (allHistory.length === 0) {
                         return (
@@ -2289,8 +2342,11 @@ export default function InventoryView({ products, add, update, remove, suppliers
         </div>
       )}
 
-      {/* Direct Stock Adjustment Modal */}
-      {adjustProduct && (
+      {/* Audited Stock Adjustment Modal */}
+      {adjustProduct && (() => {
+        const pools = getProductStockPools(adjustProduct);
+        const currentPoolStock = pools[adjustPool] || 0;
+        return (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fade-in">
           <div className="bg-white max-w-md w-full rounded-2xl p-6 shadow-2xl">
             <div className="flex justify-between items-center mb-4">
@@ -2315,7 +2371,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
                   ? (adjustCustomReason.trim() || "অন্যান্য স্টক সমন্বয়") 
                   : adjustReason;
                 
-                const previousStock = Number(adjustProduct.stock) || 0;
+                const previousStock = currentPoolStock;
                 const newStock = Number(adjustNewStock);
                 
                 if (isNaN(newStock) || newStock < 0) {
@@ -2324,8 +2380,14 @@ export default function InventoryView({ products, add, update, remove, suppliers
                   return;
                 }
 
-                await update(adjustProduct.id, {
-                  stock: newStock
+                const delta = newStock - previousStock;
+                await recordStockAdjustment({
+                  productId: adjustProduct.id,
+                  stockType: adjustPool,
+                  quantityDelta: delta,
+                  reason: finalReason,
+                  referenceId: adjustProduct.id,
+                  createdBy: user?.email || "Unknown"
                 });
 
                 if (stockAdjustments && stockAdjustments.add) {
@@ -2333,34 +2395,53 @@ export default function InventoryView({ products, add, update, remove, suppliers
                     productId: adjustProduct.id,
                     productName: adjustProduct.name || "N/A",
                     sku: adjustProduct.sku || "N/A",
+                    stockType: adjustPool,
                     previousStock,
                     newStock,
-                    quantityChanged: newStock - previousStock,
+                    quantityChanged: delta,
                     reason: finalReason,
                     date: new Date().toISOString(),
                     user: user?.email || "Unknown"
                   });
                 }
 
-                await recordStockMovement(adjustProduct.id, 'ADJUSTMENT', newStock - previousStock, adjustProduct.id);
                 toast.success("স্টক সমন্বয় সফলভাবে সম্পন্ন হয়েছে!");
                 setAdjustProduct(null);
-              } catch (err) {
+              } catch (err: any) {
                 console.error("Adjustment failure:", err);
-                toast.error("সমন্বয় রেকর্ড করা সম্ভব হয়নি।");
+                toast.error(err?.message || "সমন্বয় রেকর্ড করা সম্ভব হয়নি।");
               } finally {
                 setIsSavingAdjustment(false);
               }
             }} className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">বর্তমান স্টক</label>
+                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">স্টক ধরন (Stock Pool *)</label>
+                <select
+                  value={adjustPool}
+                  onChange={(e) => {
+                    const nextPool = e.target.value as StockPool;
+                    setAdjustPool(nextPool);
+                    setAdjustNewStock(String(pools[nextPool] || 0));
+                  }}
+                  className="w-full border rounded-lg p-2.5 bg-white text-sm font-bold"
+                >
+                  <option value="Fresh">Fresh (ফ্রেশ স্টক: {pools.Fresh})</option>
+                  <option value="Reserved">Reserved (রিজার্ভড স্টক: {pools.Reserved})</option>
+                  <option value="Damage">Damage (ড্যামেজ স্টক: {pools.Damage})</option>
+                  <option value="Claim">Claim (ক্লেইম স্টক: {pools.Claim})</option>
+                  <option value="SubDB">SubDB (সাবডিবি স্টক: {pools.SubDB})</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">বর্তমান {adjustPool} স্টক</label>
                 <div className="bg-gray-50 border border-gray-150 p-3 rounded-lg text-lg font-mono font-bold text-gray-700">
-                  {adjustProduct.stock} {adjustProduct.unit || "pcs"}
+                  {currentPoolStock} {adjustProduct.unit || "pcs"}
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">নতুন স্টক সংখ্যা (New Stock * )</label>
+                <label className="block text-xs font-bold text-gray-500 uppercase mb-1">নতুন {adjustPool} স্টক সংখ্যা (New Stock *)</label>
                 <div className="relative">
                   <input 
                     type="number" 
@@ -2377,14 +2458,14 @@ export default function InventoryView({ products, add, update, remove, suppliers
                 </div>
                 <div className="mt-1.5 text-xs">
                   {(() => {
-                    const prev = Number(adjustProduct.stock) || 0;
+                    const prev = currentPoolStock;
                     const next = Number(adjustNewStock);
                     if (isNaN(next)) return null;
                     const diff = next - prev;
                     if (diff > 0) {
-                      return <span className="text-green-600 font-medium">+ {diff} পিস মজুদে অতিরিক্ত যোগ হবে</span>;
+                      return <span className="text-green-600 font-medium">+ {diff} পিস {adjustPool} মজুদে অতিরিক্ত যোগ হবে</span>;
                     } else if (diff < 0) {
-                      return <span className="text-red-500 font-medium">{diff} পিস মজুদ থেকে কমানো হবে (হ্রাস পাবে)</span>;
+                      return <span className="text-red-500 font-medium">{diff} পিস {adjustPool} মজুদ থেকে কমানো হবে (হ্রাস পাবে)</span>;
                     } else {
                       return <span className="text-gray-400">স্টক সংখ্যার কোনো পরিবর্তন হবে না</span>;
                     }
@@ -2432,7 +2513,7 @@ export default function InventoryView({ products, add, update, remove, suppliers
                 </button>
                 <button 
                   type="submit" 
-                  disabled={isSavingAdjustment || Number(adjustProduct.stock) === Number(adjustNewStock)}
+                  disabled={isSavingAdjustment || currentPoolStock === Number(adjustNewStock)}
                   className="flex-1 btn-primary py-3 disabled:opacity-50 font-semibold"
                 >
                   {isSavingAdjustment ? "লোডিং..." : "সমন্বয় সেভ করুন"}
@@ -2441,7 +2522,8 @@ export default function InventoryView({ products, add, update, remove, suppliers
             </form>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* General Stock Audit Log (List of all Adjustments) */}
       {showAuditLog && (

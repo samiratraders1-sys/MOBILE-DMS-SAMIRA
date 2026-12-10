@@ -40,7 +40,13 @@ import {
   Line, 
   ComposedChart 
 } from "recharts";
-import { calculateLedger } from "../utils/ledgerCalculator";
+import { generateCustomerLedger, isPostedLedgerEntry } from "../lib/ledgerEngine";
+import {
+  deduplicateAccounts,
+  resolveCashAccountId,
+  validateCollectionInput,
+} from "../lib/collectionEngine";
+import type { CollectionCustodyStage } from "../types";
 import toast from "react-hot-toast";
 
 interface CustomerCollectionModuleProps {
@@ -49,6 +55,8 @@ interface CustomerCollectionModuleProps {
   products: any[];
   transactions: any[];
   accounts: any[];
+  staff?: any[];
+  user?: any;
   addPayment: (record: any) => Promise<any>;
   role: string;
 }
@@ -59,19 +67,24 @@ export default function CustomerCollectionModule({
   products,
   transactions,
   accounts,
+  staff = [],
+  user,
   addPayment,
   role
 }: CustomerCollectionModuleProps) {
+  const uniqueAccounts = useMemo(() => deduplicateAccounts(accounts), [accounts]);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedBeatFilter, setSelectedBeatFilter] = useState("all");
   const [onlyDuesFilter, setOnlyDuesFilter] = useState(false);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [paymentAmounts, setPaymentAmounts] = useState<Record<string, string>>({});
   
-  // Payment metadata states
+  // Payment metadata & Custody Chain states (Customer -> Collector -> Manager -> Admin -> Bank)
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split("T")[0]);
-  const [selectedAccountId, setSelectedAccountId] = useState(() => accounts[0]?.id || "default");
+  const [selectedAccountId, setSelectedAccountId] = useState(() => resolveCashAccountId(undefined, accounts));
   const [paymentMethod, setPaymentMethod] = useState("Cash"); // "Cash", "bKash", "Bank"
+  const [custodyStage, setCustodyStage] = useState<CollectionCustodyStage>("MANAGER");
+  const [collectorId, setCollectorId] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Chart visibility state
@@ -86,7 +99,9 @@ export default function CustomerCollectionModule({
   const [quickPayCustomerId, setQuickPayCustomerId] = useState<string>("");
   const [quickPayAmount, setQuickPayAmount] = useState<string>("");
   const [quickPayMethod, setQuickPayMethod] = useState<string>("Cash");
-  const [quickPayAccountId, setQuickPayAccountId] = useState<string>(() => accounts[0]?.id || "default");
+  const [quickPayAccountId, setQuickPayAccountId] = useState<string>(() => resolveCashAccountId(undefined, accounts));
+  const [quickPayCustodyStage, setQuickPayCustodyStage] = useState<CollectionCustodyStage>("MANAGER");
+  const [quickPayCollectorId, setQuickPayCollectorId] = useState<string>("");
   const [quickPaySupplierId, setQuickPaySupplierId] = useState<string>("auto");
 
   // Auto-notification settings state
@@ -134,10 +149,10 @@ export default function CustomerCollectionModule({
     return 60000;
   };
 
-  // Calculate ledger balances for all customers
+  // Calculate ledger balances for all customers from Universal Ledger (Single Source of Truth)
   const customersWithBalances = useMemo(() => {
     return customers.map(c => {
-      const ledg = calculateLedger(c.id, "customer", transactions, suppliers, products, 0);
+      const ledg = generateCustomerLedger(transactions, { partyId: c.id, suppliers });
       return {
         ...c,
         totalDue: ledg.totalDue,
@@ -145,16 +160,22 @@ export default function CustomerCollectionModule({
         ledgerData: ledg
       };
     });
-  }, [customers, transactions, suppliers, products]);
+  }, [customers, transactions, suppliers]);
 
   // Overall KPI Statistics
   const stats = useMemo(() => {
     const totalMarketDue = customersWithBalances.reduce((sum, c) => sum + (c.totalDue > 0 ? c.totalDue : 0), 0);
     const dueCustomersCount = customersWithBalances.filter(c => c.totalDue > 0).length;
     
-    // Today's collections
-    const todaysTx = transactions.filter(t => t.type === "payment_in" && (t.date === paymentDate || !t.date));
-    const todayCollected = todaysTx.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+    // Today's collections (supports canonical ledger_entries & legacy transactions)
+    const isCollectionEntry = (t: any) =>
+      isPostedLedgerEntry(t) &&
+      (t.type === "payment_in" ||
+      (t.ledgerType === "CUSTOMER" && (t.entryType === "COLLECTION" || t.entryType === "PAYMENT_IN")));
+    const getEntryAmount = (t: any) => Number(t.credit || t.amount || 0);
+
+    const todaysTx = transactions.filter(t => isCollectionEntry(t) && (t.date === paymentDate || !t.date));
+    const todayCollected = todaysTx.reduce((sum, t) => sum + getEntryAmount(t), 0);
 
     return {
       totalMarketDue,
@@ -172,6 +193,10 @@ export default function CustomerCollectionModule({
   const collectionTrendData = useMemo(() => {
     const days = [];
     const baseDate = paymentDate ? new Date(paymentDate) : new Date();
+    const isCollectionEntry = (t: any) =>
+      isPostedLedgerEntry(t) &&
+      (t.type === "payment_in" ||
+      (t.ledgerType === "CUSTOMER" && (t.entryType === "COLLECTION" || t.entryType === "PAYMENT_IN")));
     
     for (let i = 6; i >= 0; i--) {
       const d = new Date(baseDate);
@@ -179,8 +204,8 @@ export default function CustomerCollectionModule({
       const dateStr = d.toISOString().split("T")[0];
       const dayLabel = d.toLocaleDateString("bn-BD", { month: "short", day: "numeric" });
       
-      const dayTx = transactions.filter(t => t.type === "payment_in" && t.date === dateStr);
-      const collected = dayTx.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      const dayTx = transactions.filter(t => isCollectionEntry(t) && t.date === dateStr);
+      const collected = dayTx.reduce((sum, t) => sum + (Number(t.credit || t.amount) || 0), 0);
       
       days.push({
         dateStr,
@@ -194,9 +219,13 @@ export default function CustomerCollectionModule({
 
   const currentMonthCollected = useMemo(() => {
     const currentMonthPrefix = (paymentDate || new Date().toISOString()).slice(0, 7);
+    const isCollectionEntry = (t: any) =>
+      isPostedLedgerEntry(t) &&
+      (t.type === "payment_in" ||
+      (t.ledgerType === "CUSTOMER" && (t.entryType === "COLLECTION" || t.entryType === "PAYMENT_IN")));
     return transactions
-      .filter(t => t.type === "payment_in" && t.date?.startsWith(currentMonthPrefix))
-      .reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
+      .filter(t => isCollectionEntry(t) && t.date?.startsWith(currentMonthPrefix))
+      .reduce((sum, t) => sum + (Number(t.credit || t.amount) || 0), 0);
   }, [transactions, paymentDate]);
 
   const monthlyAchievementPercent = Math.min(100, Math.round((currentMonthCollected / monthlyTarget) * 100));
@@ -269,7 +298,7 @@ export default function CustomerCollectionModule({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedCustomerId, paymentAmounts, paymentMethod, selectedAccountId, paymentDate]);
+  }, [selectedCustomerId, paymentAmounts, paymentMethod, selectedAccountId, paymentDate, custodyStage, collectorId]);
 
   // Handle selecting a customer
   const handleSelectCustomer = (customerId: string) => {
@@ -292,7 +321,9 @@ export default function CustomerCollectionModule({
       setQuickPayCustomerId(targetCust.id);
       setQuickPayAmount(targetCust.totalDue > 0 ? String(targetCust.totalDue) : "");
     }
-    setQuickPayAccountId(selectedAccountId || accounts[0]?.id || "default");
+    setQuickPayAccountId(selectedAccountId || resolveCashAccountId(undefined, uniqueAccounts));
+    setQuickPayCustodyStage(custodyStage);
+    setQuickPayCollectorId(collectorId);
     setShowQuickPayModal(true);
   };
 
@@ -360,6 +391,23 @@ export default function CustomerCollectionModule({
       return;
     }
 
+    const resolvedAccId = resolveCashAccountId(selectedAccountId, uniqueAccounts);
+    const validation = validateCollectionInput({
+      customerId: selectedCustomerId,
+      amount: totalAllocationSum,
+      custodyStage,
+      collectorId: custodyStage === "COLLECTOR" ? collectorId : undefined,
+      accountId: custodyStage !== "COLLECTOR" ? resolvedAccId : undefined,
+    });
+    if (!validation.valid) {
+      toast.error(validation.errors[0]);
+      return;
+    }
+
+    const isAdmin = role === "admin";
+    const collectorObj = custodyStage === "COLLECTOR" ? staff.find((s) => s.id === collectorId) : null;
+    const actorEmail = user?.email || role || "system";
+
     setIsSubmitting(true);
     const voucherBreakdown: any[] = [];
     const timestamp = new Date().toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' });
@@ -381,7 +429,14 @@ export default function CustomerCollectionModule({
           entityId: selectedCustomerId,
           supplierId: suppId,
           method: paymentMethod,
-          accountId: selectedAccountId,
+          accountId: resolvedAccId,
+          custodyStage,
+          collectorId: custodyStage === "COLLECTOR" ? collectorId : undefined,
+          collectorName: collectorObj?.name,
+          createdBy: actorEmail,
+          approved: isAdmin,
+          status: isAdmin ? "approved" : "pending_approval",
+          approvalStatus: isAdmin ? "Posted" : "Submitted",
           description: `কাস্টমার বকেয়া কালেকশন (${supplierName})`
         });
 
@@ -391,7 +446,7 @@ export default function CustomerCollectionModule({
         });
       }
 
-      const accountObj = accounts.find(a => a.id === selectedAccountId);
+      const accountObj = uniqueAccounts.find(a => a.id === resolvedAccId);
       const voucherDataObj = {
         voucherNo,
         date: paymentDate,
@@ -399,8 +454,9 @@ export default function CustomerCollectionModule({
         customerName: selectedCustomer.name,
         customerPhone: getCustomerPhone(selectedCustomer),
         customerBeat: getCustomerBeat(selectedCustomer),
-        accountName: accountObj ? accountObj.name : "Cash Account",
+        accountName: custodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || "DSR"})` : (accountObj ? accountObj.name : "Cash Account"),
         paymentMethod,
+        custodyStage,
         totalAmount: totalAllocationSum,
         items: voucherBreakdown,
         previousDue: selectedCustomer.totalDue,
@@ -410,7 +466,11 @@ export default function CustomerCollectionModule({
       // Prepare voucher print data
       setLastVoucherData(voucherDataObj);
 
-      toast.success(`৳ ${totalAllocationSum.toLocaleString()} কালেকশন রসিদ তৈরি হয়েছে!`);
+      toast.success(
+        isAdmin
+          ? `৳ ${totalAllocationSum.toLocaleString()} কালেকশন লেজারে পোস্ট ও রসিদ তৈরি হয়েছে!`
+          : `৳ ${totalAllocationSum.toLocaleString()} কালেকশন সাবমিট হয়েছে! অ্যাডমিন অনুমোদনের পর লেজারে যুক্ত হবে।`
+      );
       
       // Auto notification trigger if enabled
       if (autoSendNotification) {
@@ -474,12 +534,44 @@ export default function CustomerCollectionModule({
       return;
     }
 
+    const resolvedAccId = resolveCashAccountId(quickPayAccountId, uniqueAccounts);
+    const validation = validateCollectionInput({
+      customerId: qCust.id,
+      amount: amountNum,
+      custodyStage: quickPayCustodyStage,
+      collectorId: quickPayCustodyStage === "COLLECTOR" ? quickPayCollectorId : undefined,
+      accountId: quickPayCustodyStage !== "COLLECTOR" ? resolvedAccId : undefined,
+    });
+    if (!validation.valid) {
+      toast.error(validation.errors[0]);
+      return;
+    }
+
+    const isAdmin = role === "admin";
+    const collectorObj = quickPayCustodyStage === "COLLECTOR" ? staff.find((s) => s.id === quickPayCollectorId) : null;
+    const actorEmail = user?.email || role || "system";
+
     setIsSubmitting(true);
     const voucherBreakdown: any[] = [];
     const timestamp = new Date().toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' });
     const voucherNo = `REC-${Date.now().toString().slice(-6)}`;
 
     try {
+      const commonFields = {
+        date: paymentDate,
+        type: "in",
+        entityId: qCust.id,
+        method: quickPayMethod,
+        accountId: resolvedAccId,
+        custodyStage: quickPayCustodyStage,
+        collectorId: quickPayCustodyStage === "COLLECTOR" ? quickPayCollectorId : undefined,
+        collectorName: collectorObj?.name,
+        createdBy: actorEmail,
+        approved: isAdmin,
+        status: isAdmin ? "approved" : "pending_approval",
+        approvalStatus: isAdmin ? "Posted" : "Submitted",
+      };
+
       if (quickPaySupplierId === "auto") {
         let remainingToAllocate = amountNum;
         const brandDues = qCust.ledgerData?.supplierBreakdown || [];
@@ -492,13 +584,9 @@ export default function CustomerCollectionModule({
             const supplierName = supplierObj ? (supplierObj.company || supplierObj.name) : (b.supplierId === "all" ? "সাধারণ / কোম্পানি বকেয়া" : "অন্যান্য");
 
             await addPayment({
-              date: paymentDate,
+              ...commonFields,
               amount: alloc,
-              type: "in",
-              entityId: qCust.id,
               supplierId: b.supplierId,
-              method: quickPayMethod,
-              accountId: quickPayAccountId,
               description: `কুইক পে কালেকশন (${supplierName})`
             });
 
@@ -512,13 +600,9 @@ export default function CustomerCollectionModule({
 
         if (remainingToAllocate > 0) {
           await addPayment({
-            date: paymentDate,
+            ...commonFields,
             amount: remainingToAllocate,
-            type: "in",
-            entityId: qCust.id,
             supplierId: "all",
-            method: quickPayMethod,
-            accountId: quickPayAccountId,
             description: `কুইক পে অতিরিক্ত কালেকশন (সাধারণ)`
           });
           voucherBreakdown.push({
@@ -531,13 +615,9 @@ export default function CustomerCollectionModule({
         const supplierName = supplierObj ? (supplierObj.company || supplierObj.name) : "সাধারণ বকেয়া";
 
         await addPayment({
-          date: paymentDate,
+          ...commonFields,
           amount: amountNum,
-          type: "in",
-          entityId: qCust.id,
           supplierId: quickPaySupplierId,
-          method: quickPayMethod,
-          accountId: quickPayAccountId,
           description: `কুইক পে কালেকশন (${supplierName})`
         });
 
@@ -547,7 +627,7 @@ export default function CustomerCollectionModule({
         });
       }
 
-      const accountObj = accounts.find(a => a.id === quickPayAccountId);
+      const accountObj = uniqueAccounts.find(a => a.id === resolvedAccId);
       const quickVoucherObj = {
         voucherNo,
         date: paymentDate,
@@ -555,8 +635,9 @@ export default function CustomerCollectionModule({
         customerName: qCust.name,
         customerPhone: getCustomerPhone(qCust),
         customerBeat: getCustomerBeat(qCust),
-        accountName: accountObj ? accountObj.name : "Cash Account",
+        accountName: quickPayCustodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || "DSR"})` : (accountObj ? accountObj.name : "Cash Account"),
         paymentMethod: quickPayMethod,
+        custodyStage: quickPayCustodyStage,
         totalAmount: amountNum,
         items: voucherBreakdown,
         previousDue: qCust.totalDue,
@@ -565,7 +646,11 @@ export default function CustomerCollectionModule({
 
       setLastVoucherData(quickVoucherObj);
 
-      toast.success(`⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন সফল হয়েছে!`);
+      toast.success(
+        isAdmin
+          ? `⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন সফল হয়েছে!`
+          : `⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন সাবমিট হয়েছে (অ্যাডমিন অনুমোদনের অপেক্ষায়)।`
+      );
 
       // Auto notification trigger if enabled
       if (autoSendNotification) {
@@ -632,14 +717,18 @@ export default function CustomerCollectionModule({
   const doubleEntryStatement = useMemo(() => {
     if (!selectedCustomerId) return [];
     return transactions
-      .filter(t => t.partyId === selectedCustomerId && t.type === "payment_in")
+      .filter(t =>
+        isPostedLedgerEntry(t) &&
+        t.partyId === selectedCustomerId &&
+        (t.type === "payment_in" || (t.ledgerType === "CUSTOMER" && (t.entryType === "COLLECTION" || t.entryType === "PAYMENT_IN")))
+      )
       .slice(0, 6)
       .map((t, idx) => ({
         id: t.id || `mock_${idx}`,
-        refId: t.id ? t.id.slice(-8) : `coll_${idx}`,
+        refId: (t.referenceId || t.id) ? String(t.referenceId || t.id).slice(-8) : `coll_${idx}`,
         date: t.date || paymentDate,
-        method: t.method || "Cash",
-        amount: Number(t.amount) || 0,
+        method: t.paymentMethod || t.method || "Cash",
+        amount: Number(t.credit || t.amount) || 0,
         createdBy: t.createdBy || "CASHIER",
         supplierId: t.supplierId,
         supplierName: suppliers.find(s => s.id === t.supplierId)?.company || (t.supplierId === "all" ? "সাধারণ" : "সাপ্লায়ার")
@@ -725,9 +814,9 @@ export default function CustomerCollectionModule({
               onChange={(e) => setSelectedAccountId(e.target.value)}
               className="bg-transparent border-none outline-none text-xs font-black text-white focus:ring-0 cursor-pointer"
             >
-              {accounts.map(acc => (
+              {uniqueAccounts.map(acc => (
                 <option key={acc.id} value={acc.id} className="bg-slate-900 text-white">
-                  {acc.name} (৳ {acc.balance?.toLocaleString() || 0})
+                  {acc.name}
                 </option>
               ))}
             </select>
@@ -1275,48 +1364,86 @@ export default function CustomerCollectionModule({
                   </div>
                 </div>
 
-                {/* Counter Payment Method Selection */}
-                <div className="space-y-2">
-                  <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider">
-                    পেমেন্ট মেথড
-                  </p>
-                  
-                  <div className="grid grid-cols-3 gap-2">
-                    <button
-                      onClick={() => setPaymentMethod("Cash")}
-                      className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        paymentMethod === "Cash"
-                          ? "bg-emerald-600 border-emerald-600 text-white shadow-xs"
-                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                      }`}
-                    >
-                      <Coins className="w-3.5 h-3.5" />
-                      ক্যাশ
-                    </button>
+                {/* Counter Payment Method & Custody Stage Selection */}
+                <div className="space-y-3">
+                  <div className="space-y-2">
+                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-wider">
+                      পেমেন্ট মেথড
+                    </p>
+                    <div className="grid grid-cols-3 gap-2">
+                      <button
+                        onClick={() => setPaymentMethod("Cash")}
+                        className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          paymentMethod === "Cash"
+                            ? "bg-emerald-600 border-emerald-600 text-white shadow-xs"
+                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        <Coins className="w-3.5 h-3.5" />
+                        ক্যাশ
+                      </button>
 
-                    <button
-                      onClick={() => setPaymentMethod("bKash")}
-                      className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        paymentMethod === "bKash"
-                          ? "bg-[#D12053] border-[#D12053] text-white shadow-xs"
-                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                      }`}
-                    >
-                      <Smartphone className="w-3.5 h-3.5" />
-                      বিকাশ
-                    </button>
+                      <button
+                        onClick={() => setPaymentMethod("bKash")}
+                        className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          paymentMethod === "bKash"
+                            ? "bg-[#D12053] border-[#D12053] text-white shadow-xs"
+                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        <Smartphone className="w-3.5 h-3.5" />
+                        বিকাশ
+                      </button>
 
-                    <button
-                      onClick={() => setPaymentMethod("Bank")}
-                      className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        paymentMethod === "Bank"
-                          ? "bg-slate-900 border-slate-900 text-white shadow-xs"
-                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                      }`}
-                    >
-                      <Building className="w-3.5 h-3.5" />
-                      ব্যাংক চেক
-                    </button>
+                      <button
+                        onClick={() => setPaymentMethod("Bank")}
+                        className={`py-2 px-3 rounded-xl text-[11px] font-extrabold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          paymentMethod === "Bank"
+                            ? "bg-slate-900 border-slate-900 text-white shadow-xs"
+                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                        }`}
+                      >
+                        <Building className="w-3.5 h-3.5" />
+                        ব্যাংক চেক
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">
+                        কাস্টডি স্তর (Custody)
+                      </label>
+                      <select
+                        value={custodyStage}
+                        onChange={(e) => setCustodyStage(e.target.value as CollectionCustodyStage)}
+                        className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none"
+                      >
+                        <option value="MANAGER">ম্যানেজার ক্যাশ (Manager)</option>
+                        <option value="COLLECTOR">কালেক্টর / DSR হাতে</option>
+                        <option value="ADMIN">অ্যাডমিন ক্যাশ (Admin)</option>
+                        <option value="BANK">ব্যাংক / মোবাইল ব্যাংকিং</option>
+                      </select>
+                    </div>
+                    {custodyStage === "COLLECTOR" && (
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-wider block">
+                          কালেক্টর / DSR নির্বাচন
+                        </label>
+                        <select
+                          value={collectorId}
+                          onChange={(e) => setCollectorId(e.target.value)}
+                          className="w-full p-2 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-slate-800 outline-none"
+                        >
+                          <option value="">-- কালেক্টর বাছাই করুন --</option>
+                          {staff.map(st => (
+                            <option key={st.id} value={st.id}>
+                              {st.name} ({st.role || "DSR"})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1512,7 +1639,7 @@ export default function CustomerCollectionModule({
               </select>
             </div>
 
-            {/* Quick Pay Method & Account */}
+            {/* Quick Pay Method, Custody & Account */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="text-[10px] font-extrabold text-slate-500 uppercase">পেমেন্ট মেথড</label>
@@ -1535,20 +1662,52 @@ export default function CustomerCollectionModule({
               </div>
 
               <div className="space-y-1">
+                <label className="text-[10px] font-extrabold text-slate-500 uppercase">কাস্টডি স্তর</label>
+                <select
+                  value={quickPayCustodyStage}
+                  onChange={(e) => setQuickPayCustodyStage(e.target.value as CollectionCustodyStage)}
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none"
+                >
+                  <option value="MANAGER">ম্যানেজার ক্যাশ (Manager)</option>
+                  <option value="COLLECTOR">কালেক্টর / DSR হাতে</option>
+                  <option value="ADMIN">অ্যাডমিন ক্যাশ (Admin)</option>
+                  <option value="BANK">ব্যাংক / মোবাইল ব্যাংকিং</option>
+                </select>
+              </div>
+            </div>
+
+            {quickPayCustodyStage === "COLLECTOR" ? (
+              <div className="space-y-1">
+                <label className="text-[10px] font-extrabold text-slate-500 uppercase">কালেক্টর / DSR নির্বাচন</label>
+                <select
+                  value={quickPayCollectorId}
+                  onChange={(e) => setQuickPayCollectorId(e.target.value)}
+                  className="w-full p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-xs font-bold text-slate-800 outline-none"
+                >
+                  <option value="">-- কালেক্টর বাছাই করুন --</option>
+                  {staff.map(st => (
+                    <option key={st.id} value={st.id}>
+                      {st.name} ({st.role || "DSR"})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="space-y-1">
                 <label className="text-[10px] font-extrabold text-slate-500 uppercase">জমা অ্যাকাউন্ট</label>
                 <select
                   value={quickPayAccountId}
                   onChange={(e) => setQuickPayAccountId(e.target.value)}
                   className="w-full p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-800 outline-none"
                 >
-                  {accounts.map(a => (
+                  {uniqueAccounts.map(a => (
                     <option key={a.id} value={a.id}>
                       {a.name}
                     </option>
                   ))}
                 </select>
               </div>
-            </div>
+            )}
 
             {/* Quick Submit Footer */}
             <div className="pt-3 border-t border-slate-100 flex gap-3">

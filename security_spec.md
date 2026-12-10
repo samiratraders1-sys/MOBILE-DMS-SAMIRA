@@ -1,23 +1,23 @@
-# Security Specification for samira-traders-dms
+# Security Specification for Samira Traders DMS
 
 ## Data Invariants
-- Products must have a name, price, and stock level >= 0.
-- Sales must be linked to a date and have a valid status.
-- Only authenticated users can access the distribution data.
+- Global default-deny catch-all at `/databases/{database}/documents` blocks any unmatched collection.
+- All standard operations require an authenticated Firebase Auth session with `email_verified == true` (except `test/connection` health check).
+- Admin identity relies strictly on `/admins/{uid}` existence or verified bootstrapped admin emails (`samiratraders1@gmail.com`, `samiratraders.barguna@gmail.com` with `email_verified == true`).
+- Every multi-tenant business collection enforces `companyId` isolation matching the authenticated user's `/users/{uid}.companyId` or verified admin access.
+- Immutable audit/financial records (`ledger_entries`, `stockMovements`) forbid client deletion and guard against unauthorized mutation.
+- User profile updates block self-assigned `role` / `roleId` privilege escalation and `companyId` tampering.
 
-## The Dirty Dozen (Test Cases)
-1. Unauthenticated user attempts to read products. (DENY)
-2. Unauthenticated user attempts to create a sale. (DENY)
-3. Authenticated user attempts to delete a product without permissions. (DENY if we had roles)
-4. Creating a product with a negative stock level. (DENY)
-5. Creating a product without a name. (DENY)
-6. Updating a product's SKU to an invalid format. (DENY)
-7. Customer creation without a name. (DENY)
-8. Sale record with total amount less than 0. (DENY)
-9. Tampering with the `createdAt` timestamp. (DENY)
-10. Anonymous users reading customer list. (DENY)
-11. Updating a product's immutable ID field. (DENY)
-12. Attempting to list all users' private settings (if any). (DENY)
-
-## Test Suite Plan
-Use `firestore.rules.test.ts` to verify these gates.
+## The Dirty Dozen (Red Team Attack Payloads)
+1. Unauthenticated read on `/products` -> **DENY**
+2. Unauthenticated write on `/sales` -> **DENY**
+3. Spoofed admin login (`email: "samiratraders1@gmail.com"` with `email_verified: false`) attempting write to `/companies/samira-traders` -> **DENY**
+4. Regular user self-escalating `role: "admin"` during `/users/{uid}` create or update -> **DENY**
+5. Cross-tenant query (`where("companyId", "==", "other-company")`) on `/customers` or `/ledger_entries` -> **DENY**
+6. Unfiltered `list` query on `/customers` by a non-admin tenant user -> **DENY**
+7. Shadow field injection (`{ uid, email, isSuperAdmin: true }`) on `/admins/{uid}` -> **DENY**
+8. Resource exhaustion / ID poisoning (`docId` > 128 chars or containing invalid symbols) -> **DENY**
+9. Non-admin attempt to delete `/ledger_entries/{id}` or `/stockMovements/{id}` -> **DENY**
+10. Cross-tenant `companyId` mutation during `/products/{id}` update -> **DENY**
+11. Unverified user creating `/ledger_entries` with negative `debit` or invalid `ledgerType` -> **DENY**
+12. Reading another company's `/users/{otherUid}` PII document -> **DENY**

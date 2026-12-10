@@ -3,7 +3,7 @@ import {
   ShieldCheck, CheckCircle, XCircle, ShoppingBag, 
   CheckSquare, Landmark, Award, Calendar, RefreshCcw, DollarSign, Loader2, Eye
 } from "lucide-react";
-import { formatCurrency, getGroupColors } from "../lib/utils";
+import { formatCurrency, getGroupColors, isPendingApprovalRecord } from "../lib/utils";
 import toast from "react-hot-toast";
 import { useConfirm } from "../context/ConfirmContext";
 import DailyClosingReportModal from "./DailyClosingReportModal";
@@ -13,6 +13,8 @@ interface AdminApprovalsProps {
   sales: any[];
   summaries: any[];
   payments: any[];
+  transfers?: any[];
+  accounts?: any[];
   customers: any[];
   staff: any[];
   routes: any[];
@@ -35,6 +37,8 @@ export default function AdminApprovalsView({
   sales,
   summaries,
   payments,
+  transfers = [],
+  accounts = [],
   customers,
   staff,
   routes,
@@ -52,7 +56,7 @@ export default function AdminApprovalsView({
   onApproveSubDb,
   onRejectSubDb
 }: AdminApprovalsProps) {
-  const [activeTab, setActiveTab] = useState<"sales" | "settlement" | "payments" | "subdb">("sales");
+  const [activeTab, setActiveTab] = useState<"sales" | "settlement" | "payments" | "transfers" | "subdb">("sales");
   const [processingIds, setProcessingIds] = useState<string[]>([]);
   const [selectedItems, setSelectedItems] = useState<string[]>([]);
   const [selectedClosingReport, setSelectedClosingReport] = useState<any>(null);
@@ -68,16 +72,18 @@ export default function AdminApprovalsView({
     setSelectedItems(prev => prev.includes(id) ? prev.filter(i => i !== id) : [...prev, id]);
   };
 
-// Filtering pending items
-  const pendingSales = sales.filter(s => s.status === "pending_approval" || s.approved === false);
-  const pendingSettlements = summaries.filter(s => s.status === "pending_approval" || s.approved === false);
-  const pendingPayments = payments.filter(p => p.status === "pending_approval" || p.approved === false);
-  const pendingSubDbs = subDbs.filter(s => s.status === "pending_approval" || s.approved === false);
+// Filtering pending items (excludes rejected, cancelled, reversed, approved, settled, paid)
+  const pendingSales = sales.filter(isPendingApprovalRecord);
+  const pendingSettlements = summaries.filter(isPendingApprovalRecord);
+  const pendingPayments = payments.filter(isPendingApprovalRecord);
+  const pendingTransfers = transfers.filter(isPendingApprovalRecord);
+  const pendingSubDbs = subDbs.filter(isPendingApprovalRecord);
 
   const getPendingItems = () => {
     if (activeTab === "sales") return pendingSales;
     if (activeTab === "settlement") return pendingSettlements;
     if (activeTab === "payments") return pendingPayments;
+    if (activeTab === "transfers") return pendingTransfers;
     if (activeTab === "subdb") return pendingSubDbs;
     return [];
   };
@@ -93,6 +99,7 @@ export default function AdminApprovalsView({
           if (activeTab === 'sales') return action === 'approve' ? onApproveSale(id) : onRejectSale(id);
           if (activeTab === 'settlement') return action === 'approve' ? onApproveSettlement(id) : onRejectSettlement(id);
           if (activeTab === 'payments') return action === 'approve' ? onApprovePayment(id) : onRejectPayment(id);
+          if (activeTab === 'transfers' && onApproveTransfer && onRejectTransfer) return action === 'approve' ? onApproveTransfer(id) : onRejectTransfer(id);
           if (activeTab === 'subdb' && onApproveSubDb && onRejectSubDb) return action === 'approve' ? onApproveSubDb(id) : onRejectSubDb(id);
         })
       );
@@ -117,7 +124,7 @@ export default function AdminApprovalsView({
     }
   };
 
-  const totalPendingCount = pendingSales.length + pendingSettlements.length + pendingPayments.length + pendingSubDbs.length;
+  const totalPendingCount = pendingSales.length + pendingSettlements.length + pendingPayments.length + pendingTransfers.length + pendingSubDbs.length;
 
   const renderBulkActionBar = () => {
     const items = getPendingItems();
@@ -296,6 +303,32 @@ export default function AdminApprovalsView({
     }
   };
 
+  const handleApproveTransfer = async (id: string) => {
+    if (processingIds.includes(id) || !onApproveTransfer) return;
+    setProcessingIds(prev => [...prev, id]);
+    try {
+      await onApproveTransfer(id);
+      toast.success("ফান্ড ট্রান্সফার ও হ্যান্ডওভার অনুমোদিত এবং লেজারে পোস্ট হয়েছে");
+    } catch (e: any) {
+      toast.error("অনুমোদন ব্যর্থ হয়েছে: " + e.message);
+    } finally {
+      setProcessingIds(prev => prev.filter(item => item !== id));
+    }
+  };
+
+  const handleRejectTransfer = async (id: string) => {
+    if (processingIds.includes(id) || !onRejectTransfer) return;
+    setProcessingIds(prev => [...prev, id]);
+    try {
+      await onRejectTransfer(id);
+      toast.success("ট্রান্সফার অনুরোধ বাতিল করা হয়েছে");
+    } catch (e: any) {
+      toast.error("বাতিল করতে সমস্যা হয়েছে: " + e.message);
+    } finally {
+      setProcessingIds(prev => prev.filter(item => item !== id));
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Upper Badge */}
@@ -358,7 +391,18 @@ export default function AdminApprovalsView({
           }`}
         >
           <Landmark className="w-4 h-4" />
-          ফিন্যান্স ও ক্যাশ ট্রান্সফার ({pendingPayments.length})
+          পেমেন্ট ও খরচ ({pendingPayments.length})
+        </button>
+        <button
+          onClick={() => setActiveTab("transfers")}
+          className={`pb-3 text-sm font-extrabold transition-all border-b-2 flex items-center gap-2 cursor-pointer ${
+            activeTab === "transfers" 
+              ? "border-indigo-600 text-indigo-600" 
+              : "border-transparent text-gray-500 hover:text-gray-900"
+          }`}
+        >
+          <RefreshCcw className="w-4 h-4 text-emerald-600" />
+          হ্যান্ডওভার ও ট্রান্সফার ({pendingTransfers.length})
         </button>
         <button
           onClick={() => setActiveTab("subdb")}
@@ -691,6 +735,101 @@ export default function AdminApprovalsView({
                           className="flex-1 py-1.5 px-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-all"
                         >
                           {processingIds.includes(p.id) ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" /> অপেক্ষা করুন...
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle className="w-4 h-4" /> অনুমোদন করুন
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Tab 3b: Cash Handover & Fund Transfers */}
+        {activeTab === "transfers" && (
+          <div className="space-y-4">
+            <h3 className="font-extrabold text-gray-900 mb-2">
+              পেন্ডিং কাস্টডি হ্যান্ডওভার ও ফান্ড ট্রান্সফার (Collector → Manager → Admin → Bank)
+            </h3>
+            {renderBulkActionBar()}
+
+            {pendingTransfers.length === 0 ? (
+              <div className="text-center py-16 text-gray-400 font-semibold border-2 border-dashed rounded-2xl">
+                কোনো পেন্ডিং ফান্ড ট্রান্সফার বা ক্যাশ হ্যান্ডওভার নেই
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                {pendingTransfers.map(t => {
+                  const fromAcc = accounts.find(a => a.id === t.fromAccountId);
+                  const toAcc = accounts.find(a => a.id === t.toAccountId);
+                  const collectorObj = t.collectorId ? staff.find(st => st.id === t.collectorId) : null;
+                  const fromLabel = t.transferType === "COLLECTOR_TO_MANAGER"
+                    ? `কালেক্টর: ${t.collectorName || collectorObj?.name || t.collectorId}`
+                    : (t.fromAccountName || fromAcc?.name || t.fromAccountId || "উৎস");
+                  const toLabel = t.toAccountName || toAcc?.name || t.toAccountId || "গন্তব্য";
+
+                  return (
+                    <div
+                      key={t.id}
+                      className={`p-5 rounded-2xl border flex flex-col justify-between bg-emerald-50/20 ${
+                        selectedItems.includes(t.id) ? "border-indigo-500" : "border-emerald-100"
+                      }`}
+                    >
+                      <div>
+                        <div className="flex justify-between items-start mb-3">
+                          <input
+                            type="checkbox"
+                            checked={selectedItems.includes(t.id)}
+                            onChange={() => toggleItemSelection(t.id)}
+                            className="w-4 h-4"
+                          />
+                          <div>
+                            <span className="text-xs font-bold text-gray-400 bg-gray-100 px-2 py-0.5 rounded leading-none">
+                              {t.date}
+                            </span>
+                            <h4 className="font-bold text-sm text-gray-900 mt-1.5 flex items-center gap-1.5 flex-wrap">
+                              <span className="inline-block px-2 py-0.5 bg-emerald-100 text-emerald-700 text-[10px] font-black rounded">
+                                {t.transferType || "ACCOUNT_TRANSFER"}
+                              </span>
+                            </h4>
+                            <p className="text-xs font-extrabold text-gray-800 mt-2">
+                              {fromLabel} → {toLabel}
+                            </p>
+                            {t.description && (
+                              <p className="text-[11px] text-gray-500 mt-1">বিবরণ: {t.description}</p>
+                            )}
+                          </div>
+                          <span className="text-lg font-black text-emerald-700">{formatCurrency(t.amount)}</span>
+                        </div>
+
+                        <div className="my-3 text-xs flex justify-between text-gray-500 border-t pt-2.5">
+                          <span>সাবমিটকারী: <strong>{t.createdBy || "ম্যানেজার"}</strong></span>
+                          <span>স্ট্যাটাস: <strong>{t.approvalStatus || "Submitted"}</strong></span>
+                        </div>
+                      </div>
+
+                      <div className="flex gap-2">
+                        <button
+                          disabled={processingIds.includes(t.id)}
+                          onClick={() => handleRejectTransfer(t.id)}
+                          className="flex-1 py-1.5 px-3 border border-red-200 hover:bg-red-50 text-red-600 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                        >
+                          <XCircle className="w-4 h-4" /> নাকচ
+                        </button>
+                        <button
+                          disabled={processingIds.includes(t.id)}
+                          onClick={() => handleApproveTransfer(t.id)}
+                          className="flex-1 py-1.5 px-3 bg-green-600 hover:bg-green-700 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-all"
+                        >
+                          {processingIds.includes(t.id) ? (
                             <>
                               <Loader2 className="w-4 h-4 animate-spin" /> অপেক্ষা করুন...
                             </>

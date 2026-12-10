@@ -5,7 +5,7 @@ import { performAppStorageCleanup, APP_VERSION } from "../lib/cleanup";
 import { THEME_PALETTES, applyThemePalette } from "../lib/theme";
 
 import { db } from "../lib/firebase";
-import { collection, getDocs, writeBatch, doc, addDoc, deleteDoc, updateDoc } from "firebase/firestore";
+import { collection, getDocs, writeBatch, doc, addDoc, deleteDoc, updateDoc, query, where } from "firebase/firestore";
 import toast from "react-hot-toast";
 import { useCompany } from "../context/CompanyContext";
 import { useConfirm } from "../context/ConfirmContext";
@@ -317,6 +317,13 @@ export default function SettingsView({
         return;
       }
 
+      if (!companyId) {
+        toast.error("কোম্পানি সিলেক্ট করা নেই!");
+        setIsSyncing(false);
+        setSyncStatus("");
+        return;
+      }
+
       const syncCollections = [
         "products", 
         "customers", 
@@ -333,8 +340,8 @@ export default function SettingsView({
         const col = syncCollections[i];
         setSyncStatus(`ফোর্স রিলোড করা হচ্ছে: ${col} (${i + 1}/${syncCollections.length})`);
         
-        // Query Firestore bypassing local caches if possible
-        const colRef = collection(db, col);
+        // Query Firestore scoped strictly to the active company
+        const colRef = query(collection(db, col), where("companyId", "==", companyId));
         await getDocs(colRef);
         await new Promise(resolve => setTimeout(resolve, 150));
       }
@@ -356,6 +363,10 @@ export default function SettingsView({
   const handleExportBackup = async (onlyCore: boolean = false) => {
     if (role !== "admin") {
       toast.error("শুধুমাত্র এডমিন ব্যাকআপ ডাউনলোড করতে পারবেন!");
+      return;
+    }
+    if (!companyId) {
+      toast.error("কোম্পানি সিলেক্ট করা নেই!");
       return;
     }
     setIsExporting(true);
@@ -392,12 +403,19 @@ export default function SettingsView({
             "payroll",
             "fixedAssets",
             "loans",
-            "returns"
+            "returns",
+            "expenses",
+            "supplierClaims",
+            "ledger_entries",
+            "stockMovements",
+            "customerGroups"
           ];
 
       for (const colName of criticalCollections) {
         setExportStatus(`ডাউনলোড হচ্ছে: ${colName}...`);
-        const colRef = collection(db, colName);
+        const colRef = colName === "roles"
+          ? collection(db, colName)
+          : query(collection(db, colName), where("companyId", "==", companyId));
         const querySnapshot = await getDocs(colRef);
         backupData[colName] = querySnapshot.docs.map(docSnap => ({
           id: docSnap.id,
@@ -454,8 +472,8 @@ export default function SettingsView({
   }, [propsCategories]);
 
   const handleAddCategory = async () => {
-      if(!newCat) return;
-      await addDoc(collection(db, "categories"), { name: newCat });
+      if(!newCat || !companyId) return;
+      await addDoc(collection(db, "categories"), { name: newCat, companyId });
       setNewCat("");
   };
 
@@ -502,6 +520,10 @@ export default function SettingsView({
   };
 
   const executeReset = async () => {
+    if (!companyId) {
+      toast.error("কোম্পানি সিলেক্ট করা নেই!");
+      return;
+    }
     const selectedCollections = RESET_OPTIONS
       .filter(option => selectedOptions[option.id])
       .flatMap(option => option.collections);
@@ -516,7 +538,7 @@ export default function SettingsView({
         await new Promise(resolve => setTimeout(resolve, 300));
         
         try {
-          const colRef = collection(db, colName);
+          const colRef = query(collection(db, colName), where("companyId", "==", companyId));
           const querySnapshot = await getDocs(colRef);
           
           if (querySnapshot.size === 0) {
@@ -540,7 +562,7 @@ export default function SettingsView({
       if (selectedCollections.includes("subDbShipments")) {
         setStatus("সাব-ডিবি পয়েন্টের ডেসক্রিপশন ব্যালেন্স রিসেট করা হচ্ছে...");
         try {
-          const subDbCol = collection(db, "subDbs");
+          const subDbCol = query(collection(db, "subDbs"), where("companyId", "==", companyId));
           const subDbSnap = await getDocs(subDbCol);
           if (subDbSnap.size > 0) {
             const batch = writeBatch(db);

@@ -42,6 +42,10 @@ export const snapshotAll = async () => {
         console.log("Firestore DB instance:", db);
 
         const companyId = localStorage.getItem("companyId");
+        if (!companyId) {
+            console.log("Snapshot skipped: No active companyId.");
+            return;
+        }
         
         for (const name of COLLECTIONS_TO_SNAPSHOT) {
             try {
@@ -49,7 +53,7 @@ export const snapshotAll = async () => {
                 if (typeof name !== 'string') continue;
                 
                 const isSystemCollection = ["companies", "licenses", "subscriptions", "roles", "permissions"].includes(name);
-                const q = (isSystemCollection || !companyId)
+                const q = isSystemCollection
                     ? query(collection(db, name))
                     : query(collection(db, name), where("companyId", "==", companyId));
 

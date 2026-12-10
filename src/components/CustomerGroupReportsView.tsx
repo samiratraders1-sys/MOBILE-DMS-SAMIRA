@@ -1,32 +1,35 @@
 import React from "react";
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from "recharts";
 import { formatCurrency } from "../lib/utils";
+import { getCustomerGroupReportData } from "../lib/reportEngine";
 
 interface CustomerGroupReportsViewProps {
   customers: any[];
   customerGroups: any[];
   sales: any[];
+  ledgerEntries?: any[];
+  startDate?: string;
+  endDate?: string;
 }
 
-export default function CustomerGroupReportsView({ customers, customerGroups, sales }: CustomerGroupReportsViewProps) {
+export default function CustomerGroupReportsView({
+  customers,
+  customerGroups,
+  sales,
+  ledgerEntries = [],
+  startDate,
+  endDate,
+}: CustomerGroupReportsViewProps) {
   const data = React.useMemo(() => {
-    const groupStats: Record<string, { name: string, totalSales: number, balance: number }> = {};
-    customerGroups.forEach(g => {
-      groupStats[g.id] = { name: g.name, totalSales: 0, balance: 0 };
+    return getCustomerGroupReportData({
+      customers,
+      customerGroups,
+      sales,
+      ledgerEntries,
+      startDate,
+      endDate,
     });
-
-    customers.forEach(c => {
-      const gId = c.groupId || "General";
-      if (!groupStats[gId]) return;
-      
-      const customerSales = (sales || []).filter(s => s.customerId === c.id);
-      const totalSales = customerSales.reduce((acc, s) => acc + Number(s.total || 0), 0);
-      groupStats[gId].totalSales += totalSales;
-      groupStats[gId].balance += Number(c.balance || 0);
-    });
-
-    return Object.values(groupStats);
-  }, [customers, customerGroups, sales]);
+  }, [customers, customerGroups, sales, ledgerEntries, startDate, endDate]);
 
   return (
     <div className="bg-white p-6 rounded-2xl border shadow-sm">

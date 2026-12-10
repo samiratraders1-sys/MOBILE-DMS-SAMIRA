@@ -1,6 +1,5 @@
 import React, { useState, useMemo } from "react";
-import { recordStockMovement } from "../lib/inventoryEngine";
-import { MovementType } from "../lib/stockMovement";
+import { recordAssignmentStock } from "../lib/inventoryEngine";
 import { Search, Plus, Trash2, FileText, UserCheck, X, Truck, Printer, Package, ChevronRight } from "lucide-react";
 import { formatCurrency, cartoonToPieces, piecesToCartoon } from "../lib/utils";
 import toast from "react-hot-toast";
@@ -159,17 +158,28 @@ export default function LoadingView({
     };
 
     try {
-      await addSummary(summaryData);
+      const createdSummaryId = (await addSummary(summaryData)) || `LOADING_SHEET_${Date.now()}`;
 
-      // Deduct inventory
-      for (const item of cart) {
-        const prodObj = products.find(p => p.id === item.productId);
-        if (prodObj && updateProduct) {
-          await updateProduct(item.productId, {
-            stock: (prodObj.stock || 0) - Number(item.totalPieces)
-          });
-        }
-        await recordStockMovement(item.productId, 'SALES', -item.totalPieces, "LOADING_SHEET_" + Date.now());
+      // Move inventory atomically: Fresh -> Reserved via Assignment
+      const assignmentItems = cart
+        .map(item => {
+          const prodObj = products.find(p => p.id === item.productId);
+          return {
+            productId: item.productId,
+            quantity: Number(item.totalPieces || 0),
+            unitCost: Number(prodObj?.cost || 0),
+            unitPrice: Number(item.price || prodObj?.price || 0),
+          };
+        })
+        .filter(it => it.quantity > 0);
+
+      if (assignmentItems.length > 0) {
+        await recordAssignmentStock(assignmentItems, String(createdSummaryId), "RESERVE", {
+          referenceType: "loadsheet",
+          date,
+          entryKeyPrefix: `load:${createdSummaryId}`,
+          allowNegativeFresh: true,
+        });
       }
 
       // Update imported selected orders status to processed

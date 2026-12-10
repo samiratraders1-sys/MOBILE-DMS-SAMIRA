@@ -261,9 +261,11 @@ export async function queryPartyTransactionsFromDb(
   limitCount: number = 200
 ): Promise<TransactionDoc[]> {
   if (!db || !partyId) return [];
+  const activeCompanyId = typeof localStorage !== "undefined" ? (localStorage.getItem("companyId") || "samira-traders") : "samira-traders";
   try {
     const q = query(
       collection(db, "transactions"),
+      where("companyId", "==", activeCompanyId),
       where("partyId", "==", partyId),
       limit(limitCount)
     );
@@ -283,9 +285,11 @@ export async function querySupplierTransactionsFromDb(
   limitCount: number = 200
 ): Promise<TransactionDoc[]> {
   if (!db || !supplierId) return [];
+  const activeCompanyId = typeof localStorage !== "undefined" ? (localStorage.getItem("companyId") || "samira-traders") : "samira-traders";
   try {
     const q = query(
       collection(db, "transactions"),
+      where("companyId", "==", activeCompanyId),
       where("supplierId", "==", supplierId),
       limit(limitCount)
     );

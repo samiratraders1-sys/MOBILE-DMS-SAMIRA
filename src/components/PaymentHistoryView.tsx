@@ -25,6 +25,7 @@ import toast from "react-hot-toast";
 import { motion, AnimatePresence } from "motion/react";
 import CSVUploader from "./CSVUploader";
 import { useConfirm } from "../context/ConfirmContext";
+import { getPaymentHistoryReportData } from "../lib/reportEngine";
 
 // Format currency in Bangladeshi Taka
 const formatCurrency = (val: number) => {
@@ -155,154 +156,42 @@ export default function PaymentHistoryView({
     return { name: entityId, type: "অন্যান্য", icon: Wallet };
   };
 
-  // Extract unique categories for filter
-  const uniqueCategories = useMemo(() => {
-    const list = payments.map(p => p.category).filter(Boolean);
-    return Array.from(new Set(list));
-  }, [payments]);
-
-  // Set preset ranges
-  const applyPresetDate = (days: number) => {
-    const end = new Date();
-    const start = new Date();
-    start.setDate(end.getDate() - days);
-    
-    setStartDate(start.toISOString().split("T")[0]);
-    setEndDate(end.toISOString().split("T")[0]);
-    setCurrentPage(1);
-  };
-
-  const clearDateRange = () => {
-    setStartDate("");
-    setEndDate("");
-    setCurrentPage(1);
-  };
-
-  // Sorted and filtered payments
-  const processedPayments = useMemo(() => {
-    let result = [...payments];
-
-    // Search filter (description, category, method, createdBy, and entity name)
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase();
-      result = result.filter(p => {
-        const descMatch = (p.description || "").toLowerCase().includes(term);
-        const catMatch = (p.category || "").toLowerCase().includes(term);
-        const methodMatch = (p.method || "").toLowerCase().includes(term);
-        const userMatch = (p.createdBy || "").toLowerCase().includes(term);
-        
-        // Evaluate entity name match unconditionally by checking getEntityDetails
-        const ent = getEntityDetails(p.entityId || "", p.category || "", p.description || "");
-        const entityNameMatch = ent.name.toLowerCase().includes(term) || ent.type.toLowerCase().includes(term);
-
-        return descMatch || catMatch || methodMatch || userMatch || entityNameMatch;
-      });
-    }
-
-    // Type filter
-    if (selectedType !== "all") {
-      result = result.filter(p => p.type === selectedType);
-    }
-
-    // Category filter
-    if (selectedCategory !== "all") {
-      result = result.filter(p => p.category === selectedCategory);
-    }
-
-    // Account ID filter
-    if (selectedAccountId !== "all") {
-      result = result.filter(p => p.accountId === selectedAccountId);
-    }
-
-    // Entity Type & Entity ID filter
-    if (selectedEntityType !== "all") {
-      result = result.filter(p => {
-        if (!p.entityId) return false;
-        const details = getEntityDetails(p.entityId, p.category, p.description);
-        if (selectedEntityType === "customer") return details.type.includes("কাস্টমার");
-        if (selectedEntityType === "supplier") return details.type.includes("সাপ্লায়ার");
-        if (selectedEntityType === "staff") return details.type.includes("স্টাফ");
-        return true;
-      });
-    }
-
-    if (selectedEntityId !== "all") {
-      result = result.filter(p => p.entityId === selectedEntityId);
-    }
-
-    // Date range filter
-    if (startDate) {
-      result = result.filter(p => p.date && p.date >= startDate);
-    }
-    if (endDate) {
-      result = result.filter(p => p.date && p.date <= endDate);
-    }
-
-    // Sorting
-    result.sort((a, b) => {
-      const dateA = String(a.date || "");
-      const dateB = String(b.date || "");
-      
-      // Fallback to createdAt for secondary ordering if dates are identical
-      if (dateA === dateB) {
-        let createA = "";
-        if (a.createdAt !== undefined && a.createdAt !== null) {
-          if (typeof a.createdAt === "string") createA = a.createdAt;
-          else if (typeof a.createdAt === "number") createA = String(a.createdAt);
-          else if (a.createdAt.seconds !== undefined) createA = String(a.createdAt.seconds);
-          else createA = String(a.createdAt);
-        }
-        let createB = "";
-        if (b.createdAt !== undefined && b.createdAt !== null) {
-          if (typeof b.createdAt === "string") createB = b.createdAt;
-          else if (typeof b.createdAt === "number") createB = String(b.createdAt);
-          else if (b.createdAt.seconds !== undefined) createB = String(b.createdAt.seconds);
-          else createB = String(b.createdAt);
-        }
-        return sortOrder === "desc" 
-          ? createB.localeCompare(createA) 
-          : createA.localeCompare(createB);
-      }
-      
-      return sortOrder === "desc" 
-        ? dateB.localeCompare(dateA) 
-        : dateA.localeCompare(dateB);
+  // Read-only Projection from Reporting Engine (Strictly excludes pending/rejected/reversed from reported totals)
+  const paymentProjection = useMemo(() => {
+    return getPaymentHistoryReportData({
+      payments,
+      customers,
+      suppliers,
+      staff,
+      searchTerm,
+      selectedType,
+      selectedCategory,
+      selectedAccountId,
+      selectedEntityType,
+      selectedEntityId,
+      startDate,
+      endDate,
+      sortOrder,
     });
-
-    return result;
   }, [
-    payments, 
-    searchTerm, 
-    selectedType, 
-    selectedCategory, 
-    selectedAccountId, 
-    selectedEntityType, 
-    selectedEntityId, 
-    startDate, 
-    endDate, 
-    sortOrder
+    payments,
+    customers,
+    suppliers,
+    staff,
+    searchTerm,
+    selectedType,
+    selectedCategory,
+    selectedAccountId,
+    selectedEntityType,
+    selectedEntityId,
+    startDate,
+    endDate,
+    sortOrder,
   ]);
 
-  // Aggregate stats on filtered data
-  const stats = useMemo(() => {
-    let inflow = 0;
-    let outflow = 0;
-    
-    processedPayments.forEach(p => {
-      const amt = Number(p.amount) || 0;
-      if (p.type === "in") {
-        inflow += amt;
-      } else if (p.type === "out") {
-        outflow += amt;
-      }
-    });
-
-    return {
-      inflow,
-      outflow,
-      balance: inflow - outflow
-    };
-  }, [processedPayments]);
+  const uniqueCategories = paymentProjection.uniqueCategories;
+  const processedPayments = paymentProjection.rows;
+  const stats = paymentProjection.stats;
 
   // Pagination calculations
   const totalPages = Math.max(1, Math.ceil(processedPayments.length / itemsPerPage));

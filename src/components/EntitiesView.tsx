@@ -1,6 +1,4 @@
 import React, { useState, useMemo } from "react";
-import { recordStockMovement } from "../lib/inventoryEngine";
-import { MovementType } from "../lib/stockMovement";
 import { Plus, Search, User, Phone, MapPin, Trash2, Calendar, DollarSign, CheckCircle2, AlertCircle, Sparkles, UserCheck, Edit, ShoppingCart, ArrowUpCircle, ArrowDownCircle, X, Check, Loader2, Tag, Percent, MessageSquare } from "lucide-react";
 import CSVUploader from "./CSVUploader";
 import DataPreviewModal from "./DataPreviewModal";
@@ -151,9 +149,11 @@ export default function EntitiesView({
     (type !== 'customer' || !groupFilter || item.groupId === groupFilter)
   );
 
+  const getEntityDisplayBalance = (entity: any) => Number(entity?.balance ?? entity?.openingBalance ?? 0);
+
   const totalBalance = useMemo(() => {
     if (type !== 'customer') return 0;
-    return filtered.reduce((acc, item) => acc + (Number(item.balance) || 0), 0);
+    return filtered.reduce((acc, item) => acc + getEntityDisplayBalance(item), 0);
   }, [filtered, type]);
 
   // Derived state configurations for the selected sale product popup
@@ -254,11 +254,6 @@ export default function EntitiesView({
          throw new Error("addPayment callback missing");
        }
 
-       if (update) {
-         const newBal = (Number(selectedCustomer.balance) || 0) - amount;
-         await update(selectedCustomer.id, { balance: newBal });
-       }
-
        toast.success("পেমেন্ট-ইন (টাকা গ্রহণ) সফল হয়েছে!");
        setPayAmount("");
        setPayNote("");
@@ -298,11 +293,6 @@ export default function EntitiesView({
          await addPayment(paymentRecord);
        } else {
          throw new Error("addPayment callback missing");
-       }
-
-       if (update) {
-         const newBal = (Number(selectedCustomer.balance) || 0) + amount;
-         await update(selectedCustomer.id, { balance: newBal });
        }
 
        toast.success("পেমেন্ট-আউট (টাকা পরিশোধ) সফল হয়েছে!");
@@ -450,23 +440,7 @@ export default function EntitiesView({
         throw new Error("addSale callback not configured");
       }
 
-      if (updateProduct) {
-        for (const item of saleItems) {
-          const deduction = (Number(item.totalPieces) || 0) + (Number(item.freeQty) || 0);
-          const prodObj = products.find(p => p.id === item.productId);
-          if (prodObj) {
-            await updateProduct(item.productId, {
-              stock: (prodObj.stock || 0) - deduction
-            });
-          }
-          await recordStockMovement(item.productId, 'SALES', -deduction, "DIRECT_SALE_" + Date.now());
-        }
-      }
-
-      if (update) {
-        const newBal = (Number(selectedCustomer.balance) || 0) + netTotal;
-        await update(selectedCustomer.id, { balance: newBal });
-      }
+      // Approval Gate (Blueprint): Pending direct sales deduct Fresh stock and post to ledger only upon approval in onApproveSale.
 
       toast.success(`সরাসরি বাকিতে পণ্য বিক্রয় সম্পন্ন! অনুমোদনের জন্য পেন্ডিং টেবে পাঠানো হয়েছে।`);
       setSaleItems([]);
@@ -511,7 +485,7 @@ export default function EntitiesView({
 
       if (type === "customer") {
         item.groupId = formData.get("groupId") as string;
-        item.balance = 0;
+        item.openingBalance = 0;
       }
 
       await add(item);
@@ -552,7 +526,7 @@ export default function EntitiesView({
       }
       if (type === "customer") {
           item.groupId = itemData.GroupId || itemData.groupId || "";
-          item.balance = Number(itemData.Balance || itemData.balance) || 0;
+          item.openingBalance = Number(itemData.OpeningBalance || itemData.Balance || itemData.balance) || 0;
       }
       if (type === "staff") {
           item.role = itemData.Role || itemData.role || "DSR";
@@ -588,7 +562,7 @@ export default function EntitiesView({
         }
         if (type === "customer") {
             item.groupId = parts[3] || "";
-            item.balance = Number(parts[4]) || 0;
+            item.openingBalance = Number(parts[4]) || 0;
         }
         if (type === "staff") {
             item.role = parts[3] || "DSR";
@@ -869,7 +843,7 @@ export default function EntitiesView({
                               📞 কল করুন
                             </a>
                           )}
-                          <span>• বাকী ব্যালেন্স: <span className="text-rose-600 font-mono font-black">{item.balance || 0} ৳</span></span>
+                          <span>• বাকী ব্যালেন্স: <span className="text-rose-600 font-mono font-black">{getEntityDisplayBalance(item)} ৳</span></span>
                         </div>
                         
                         {/* 'Recent Transactions' Section with Click-to-open-Ledger Trigger */}
@@ -1097,7 +1071,7 @@ export default function EntitiesView({
                   {type === 'customer' && (
                     <div className="flex justify-between items-center text-red-700 font-black mb-2 text-sm bg-rose-50/20 p-2.5 rounded-xl border border-rose-100/30">
                       <span>মোট বাকী:</span>
-                      <span className="font-mono text-rose-600 font-extrabold">{item.balance || 0} ৳</span>
+                      <span className="font-mono text-rose-600 font-extrabold">{getEntityDisplayBalance(item)} ৳</span>
                     </div>
                   )}
 
@@ -1563,7 +1537,7 @@ export default function EntitiesView({
                       </div>
                       <div className="text-right shrink-0">
                         <span className={`text-[10px] uppercase font-black block ${isSelected ? "text-slate-100" : "text-gray-400"}`}>বাকী:</span>
-                        <span className={`font-mono font-black text-xs ${isSelected ? "text-amber-300" : "text-rose-600"}`}>{cust.balance || 0} ৳</span>
+                        <span className={`font-mono font-black text-xs ${isSelected ? "text-amber-300" : "text-rose-600"}`}>{getEntityDisplayBalance(cust)} ৳</span>
                       </div>
                     </button>
                   );
@@ -1597,7 +1571,7 @@ export default function EntitiesView({
                   {Object.entries(
                     data.reduce((acc: any, c: any) => {
                       const group = c.groupId || "General";
-                      acc[group] = (acc[group] || 0) + (Number(c.balance) || 0);
+                      acc[group] = (acc[group] || 0) + getEntityDisplayBalance(c);
                       return acc;
                     }, {})
                   ).map(([groupName, bal]: [string, any]) => {
@@ -1688,7 +1662,7 @@ export default function EntitiesView({
 
                       <div className="bg-amber-50 text-amber-900 border border-amber-200/60 rounded-2xl p-4 flex flex-col items-center justify-center text-center shrink-0 min-w-[140px] shadow-3xs hover:scale-[1.01] transition-transform">
                         <span className="text-[9px] font-black uppercase text-amber-700 tracking-wider">রানিং বকেয়া ব্যালেন্স</span>
-                        <span className="text-xl font-mono font-black text-rose-600 mt-1">{cust.balance || 0} ৳</span>
+                        <span className="text-xl font-mono font-black text-rose-600 mt-1">{getEntityDisplayBalance(cust)} ৳</span>
                       </div>
                     </div>
 
@@ -2010,7 +1984,7 @@ export default function EntitiesView({
 
                 if (type === "customer") {
                   updated.groupId = formData.get("groupId") as string;
-                  updated.balance = Number(formData.get("balance") || 0);
+                  updated.openingBalance = Number(formData.get("openingBalance") || 0);
                 }
 
                 await update(editingItem.id, updated);
@@ -2065,8 +2039,8 @@ export default function EntitiesView({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-gray-400 api-form-label mb-1 uppercase tracking-wider">পূর্বের বাকি (টাকা)</label>
-                    <input name="balance" type="number" defaultValue={editingItem.balance || 0} className="w-full border border-gray-250 rounded-xl p-2.5 font-mono font-bold focus:ring-2 focus:ring-black outline-none bg-gray-50 focus:bg-white transition-all text-sm" />
+                    <label className="block text-xs font-bold text-gray-400 api-form-label mb-1 uppercase tracking-wider">ওপেনিং বকেয়া (Opening Balance)</label>
+                    <input name="openingBalance" type="number" defaultValue={editingItem.openingBalance || 0} className="w-full border border-gray-250 rounded-xl p-2.5 font-mono font-bold focus:ring-2 focus:ring-black outline-none bg-gray-50 focus:bg-white transition-all text-sm" />
                   </div>
                 </div>
               )}
@@ -2172,7 +2146,7 @@ export default function EntitiesView({
                       {data.length > 0 
                         ? bulkMessageTemplate
                             .replace(/{name}/g, data[0].name || "ফরহাদ হোসেন")
-                            .replace(/{balance}/g, String(data[0].balance || 4500))
+                            .replace(/{balance}/g, String(getEntityDisplayBalance(data[0]) || 4500))
                         : "মেসেজ লিখলে এখানে প্রিভিউ দেখা যাবে।"}
                     </p>
                   </div>
@@ -2212,7 +2186,7 @@ export default function EntitiesView({
                         {selectedProfiles.map((customer, idx) => {
                           const customText = bulkMessageTemplate
                             .replace(/{name}/g, customer.name || "")
-                            .replace(/{balance}/g, String(customer.balance || 0));
+                            .replace(/{balance}/g, String(getEntityDisplayBalance(customer)));
                           const isSent = bulkSentStatus[customer.id] === "sent";
 
                           // Format phone number helper
@@ -2240,7 +2214,7 @@ export default function EntitiesView({
                                     )}
                                   </div>
                                   <p className="text-[10px] font-bold text-gray-400 font-mono mt-0.5">
-                                    ফোন: {customer.phone || "N/A"} | বাকী: <span className="text-rose-600 font-black">{customer.balance || 0} ৳</span>
+                                    ফোন: {customer.phone || "N/A"} | বাকী: <span className="text-rose-600 font-black">{getEntityDisplayBalance(customer)} ৳</span>
                                   </p>
                                 </div>
 
@@ -2366,7 +2340,7 @@ export default function EntitiesView({
               <div>
                 <span className="text-[11px] uppercase tracking-wider font-extrabold text-gray-400">কাস্টমার নাম:</span>
                 <p className="text-sm font-black text-gray-900">{selectedCustomer.name}</p>
-                <p className="text-[10px] font-bold text-red-500 font-mono">পূর্বের বকেয়া: {selectedCustomer.balance || 0} ৳</p>
+                <p className="text-[10px] font-bold text-red-500 font-mono">পূর্বের বকেয়া: {getEntityDisplayBalance(selectedCustomer)} ৳</p>
               </div>
 
               <div>
@@ -2468,7 +2442,7 @@ export default function EntitiesView({
               <div>
                 <span className="text-[11px] uppercase tracking-wider font-extrabold text-gray-400">কাস্টমার নাম:</span>
                 <p className="text-sm font-black text-gray-900">{selectedCustomer.name}</p>
-                <p className="text-[10px] font-bold text-red-500 font-mono">পূর্বের বকেয়া: {selectedCustomer.balance || 0} ৳</p>
+                <p className="text-[10px] font-bold text-red-500 font-mono">পূর্বের বকেয়া: {getEntityDisplayBalance(selectedCustomer)} ৳</p>
               </div>
 
               <div>
@@ -2570,7 +2544,7 @@ export default function EntitiesView({
               <div>
                 <span className="text-[10px] uppercase tracking-wider font-extrabold text-gray-400">ক্রেতা কাস্টমার:</span>
                 <p className="text-sm font-black text-gray-900">{selectedCustomer.name}</p>
-                <p className="text-[10px] font-bold text-red-500">চলতি বাকি: {selectedCustomer.balance || 0} ৳</p>
+                <p className="text-[10px] font-bold text-red-500">চলতি বাকি: {getEntityDisplayBalance(selectedCustomer)} ৳</p>
               </div>
               <div>
                 <label className="block text-[10px] uppercase font-black text-gray-450 mb-0.5">বিক্রয় তারিখ</label>

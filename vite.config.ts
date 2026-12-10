@@ -13,7 +13,8 @@ export default defineConfig(({mode}) => {
         VitePWA({
             registerType: 'autoUpdate',
             workbox: {
-                maximumFileSizeToCacheInBytes: 10 * 1024 * 1024 // Set to 10MB to handle large bundle sizes
+                maximumFileSizeToCacheInBytes: 10 * 1024 * 1024, // Set to 10MB to handle large bundle sizes
+                navigateFallbackDenylist: [/^\/api\//, /^\/downloads\//, /\.(docx|pdf|zip)$/i]
             },
             manifest: {
                 name: 'Samira Traders DMS',

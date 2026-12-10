@@ -1,17 +1,556 @@
 rules_version = '2';
 
-// SAMIRA DMS — Firestore Security Rules (Phase 5 hardening)
-// নীতি: Firebase Auth-এ লগইন না করা কেউ কিছুই পড়তে/লিখতে পারবে না।
-// ডেমো/অফলাইন সেশন localStorage ব্যবহার করে — Firestore ছোঁয় না, তাই এতে সমস্যা নেই।
-// নোট: রোল-ভিত্তিক (admin/manager/dsr) ফাইন-গ্রেইন রুলের জন্য users কালেকশন
-// uid-কী-ডকুমেন্টে মাইগ্রেট করতে হবে (পরের ধাপে করা হবে)।
-
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // সব ডকুমেন্ট: শুধু লগইনকৃত (Firebase Auth) ইউজার পড়তে ও লিখতে পারবে
+    // Pillar 1 / Global Safety Net: Default-deny everything unmatched
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read, write: if false;
+    }
+
+    // --- Reusable Security Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in ['samiratraders1@gmail.com', 'samiratraders.barguna@gmail.com'];
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin()
+        || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function userCompanyId() {
+      return userDoc().companyId;
+    }
+
+    function isCompanyAdmin() {
+      return isAdmin()
+        || (isVerified() && hasUserDoc() && ('role' in userDoc()) && userDoc().role == 'admin');
+    }
+
+    function belongsToUserCompany(compId) {
+      return isVerified()
+        && hasUserDoc()
+        && compId is string
+        && ('companyId' in userDoc())
+        && userCompanyId() == compId;
+    }
+
+    function isAuthorizedForCompany(compId) {
+      return isAdmin() || belongsToUserCompany(compId);
+    }
+
+    function isCompanyDocMember(data) {
+      return data is map && ('companyId' in data) && isAuthorizedForCompany(data.companyId);
+    }
+
+    // --- Validation Helpers (Pillar 2: Blueprint Validation) ---
+    function isValidPayloadBase(data) {
+      return data is map && data.keys().size() <= 100;
+    }
+
+    function isValidAdminDocCreate(data, uid) {
+      return data is map
+        && data.keys().hasAll(['uid', 'email'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200;
+    }
+
+    function isValidAdminDocUpdate(data, prev, uid) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['uid', 'email'])
+        && data.diff(prev).affectedKeys().hasOnly(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.uid == uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200;
+    }
+
+    function isValidCompanyDoc(data) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['name', 'status'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && data.status in ['active', 'suspended', 'inactive'];
+    }
+
+    function isValidLicenseOrSub(data) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['companyId', 'status'])
+        && data.companyId is string && isValidId(data.companyId)
+        && data.status is string && data.status.size() >= 1 && data.status.size() <= 40;
+    }
+
+    function isValidUserDoc(data, uid) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['uid', 'email', 'companyId'])
+        && data.uid is string && data.uid == uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.companyId is string && isValidId(data.companyId);
+    }
+
+    function isValidRoleDoc(data) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['name'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100;
+    }
+
+    function isValidTenantDoc(data) {
+      return isValidPayloadBase(data)
+        && data.keys().hasAll(['companyId'])
+        && data.companyId is string && isValidId(data.companyId);
+    }
+
+    function isValidLedgerEntryDoc(data) {
+      return isValidTenantDoc(data)
+        && data.keys().hasAll(['ledgerType', 'partyId', 'entryType', 'debit', 'credit', 'referenceType', 'referenceId', 'approvalStatus', 'date', 'timestamp'])
+        && data.ledgerType in ['CUSTOMER', 'SUPPLIER', 'DSR', 'MANAGER', 'CASH', 'CLAIM', 'EXPENSE']
+        && data.partyId is string && data.partyId.size() >= 1 && data.partyId.size() <= 200
+        && data.entryType is string && data.entryType.size() >= 1 && data.entryType.size() <= 100
+        && data.debit is number && data.debit >= 0
+        && data.credit is number && data.credit >= 0
+        && data.referenceType is string && data.referenceType.size() >= 1 && data.referenceType.size() <= 100
+        && data.referenceId is string && data.referenceId.size() >= 1 && data.referenceId.size() <= 200
+        && data.approvalStatus in ['Draft', 'Submitted', 'Verified', 'Approved', 'Posted', 'Cancelled', 'Reversed']
+        && data.date is string && data.date.size() <= 40
+        && data.timestamp is number;
+    }
+
+    function isValidStockMovementDoc(data) {
+      return isValidTenantDoc(data)
+        && data.keys().hasAll(['productId', 'type', 'stockType', 'quantity', 'referenceId', 'date', 'timestamp'])
+        && data.productId is string && data.productId.size() >= 1 && data.productId.size() <= 128
+        && data.type in ['Purchase', 'Purchase Return', 'Assignment', 'Fresh Return', 'Damage Return', 'SubDB Transfer', 'SubDB Return', 'Supplier Return', 'Adjustment']
+        && data.stockType in ['Fresh', 'Reserved', 'Damage', 'Claim', 'SubDB']
+        && data.quantity is number
+        && data.referenceId is string && data.referenceId.size() >= 1 && data.referenceId.size() <= 200
+        && data.date is string && data.date.size() <= 50
+        && data.timestamp is number;
+    }
+
+    // --- 1. Startup Connection Health Check ---
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // --- 2. Admin Registry ---
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && isValidAdminDocCreate(incoming(), uid)
+        && ((isOwner(uid) && isBootstrappedAdmin()) || isAdmin());
+      allow update: if isValidId(uid)
+        && isValidAdminDocUpdate(incoming(), existing(), uid)
+        && ((isOwner(uid) && isBootstrappedAdmin()) || isAdmin());
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    // --- 3. Multi-Tenant Company, License & Subscription ---
+    match /companies/{companyId} {
+      allow get: if isValidId(companyId) && (isAdmin() || belongsToUserCompany(companyId));
+      allow list: if isAdmin() || (isVerified() && hasUserDoc() && resource.id == userCompanyId());
+      allow create: if isValidId(companyId) && isValidCompanyDoc(incoming()) && isAdmin();
+      allow update: if isValidId(companyId) && isValidCompanyDoc(incoming()) && (isAdmin() || (isCompanyAdmin() && belongsToUserCompany(companyId)));
+      allow delete: if isValidId(companyId) && isAdmin();
+    }
+
+    match /licenses/{licenseId} {
+      allow get: if isValidId(licenseId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create, update: if isValidId(licenseId) && isValidLicenseOrSub(incoming()) && isAdmin();
+      allow delete: if isValidId(licenseId) && isAdmin();
+    }
+
+    match /subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create, update: if isValidId(subscriptionId) && isValidLicenseOrSub(incoming()) && isAdmin();
+      allow delete: if isValidId(subscriptionId) && isAdmin();
+    }
+
+    // --- 4. Users & RBAC (Roles / Permissions) ---
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (
+        isOwner(uid)
+        || isAdmin()
+        || (isVerified() && hasUserDoc() && ('companyId' in existing()) && existing().companyId == userCompanyId())
+      );
+      allow list: if isAdmin()
+        || (isVerified() && ('email' in existing()) && ('email' in request.auth.token)
+            && (existing().email == request.auth.token.email || existing().email == request.auth.token.email.lower()))
+        || (isVerified() && hasUserDoc() && ('companyId' in existing()) && existing().companyId == userCompanyId());
+      allow create: if isValidId(uid) && isValidUserDoc(incoming(), uid) && (
+        isAdmin()
+        || (isCompanyAdmin() && belongsToUserCompany(incoming().companyId))
+        || (
+          isVerified()
+          && isOwner(uid)
+          && ('email' in request.auth.token)
+          && incoming().email.lower() == request.auth.token.email.lower()
+          && incoming().get('role', 'view-only') != 'admin'
+          && incoming().get('roleId', 'view-only') != 'admin'
+        )
+      );
+      allow update: if isValidId(uid) && isValidUserDoc(incoming(), uid) && (
+        isAdmin()
+        || (isCompanyAdmin() && ('companyId' in existing()) && belongsToUserCompany(existing().companyId) && incoming().companyId == existing().companyId)
+        || (
+          isVerified()
+          && isOwner(uid)
+          && ('companyId' in existing())
+          && incoming().companyId == existing().companyId
+          && incoming().get('role', '') == existing().get('role', '')
+          && incoming().get('roleId', '') == existing().get('roleId', '')
+        )
+      );
+      allow delete: if isValidId(uid) && uid != request.auth.uid && (
+        isAdmin()
+        || (isCompanyAdmin() && ('companyId' in existing()) && belongsToUserCompany(existing().companyId))
+      );
+    }
+
+    match /roles/{roleId} {
+      allow get: if isValidId(roleId) && (
+        isAdmin()
+        || isCompanyDocMember(existing())
+        || (isVerified() && !('companyId' in existing()))
+      );
+      allow list: if isAdmin()
+        || isCompanyDocMember(existing())
+        || (isVerified() && !('companyId' in existing()));
+      allow create: if isValidId(roleId) && isValidRoleDoc(incoming()) && (
+        isAdmin()
+        || (isCompanyAdmin() && ('companyId' in incoming()) && belongsToUserCompany(incoming().companyId))
+      );
+      allow update: if isValidId(roleId) && isValidRoleDoc(incoming()) && (
+        isAdmin()
+        || (isCompanyAdmin() && ('companyId' in existing()) && belongsToUserCompany(existing().companyId) && ('companyId' in incoming()) && incoming().companyId == existing().companyId)
+      );
+      allow delete: if isValidId(roleId) && (
+        isAdmin()
+        || (isCompanyAdmin() && ('companyId' in existing()) && belongsToUserCompany(existing().companyId))
+      );
+    }
+
+    match /permissions/{permissionId} {
+      allow get: if isValidId(permissionId) && isVerified();
+      allow list: if isAdmin() || (isVerified() && ('id' in existing()));
+      allow write: if isValidId(permissionId) && isAdmin();
+    }
+
+    // --- 5. Immutable Financial Ledger & Inventory Movement Ledgers ---
+    match /ledger_entries/{entryId} {
+      allow get: if isValidId(entryId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(entryId) && isValidLedgerEntryDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(entryId) && isValidLedgerEntryDoc(incoming()) && isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId);
+      allow delete: if false;
+    }
+
+    match /stockMovements/{movId} {
+      allow get: if isValidId(movId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(movId) && isValidStockMovementDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // --- 6. Explicit Tenant Business Collections (No `in [...]` 20-item limit truncation) ---
+    match /products/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /routes/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /staff/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /summaries/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /customers/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /suppliers/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /orders/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /customerGroups/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /sales/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /transfers/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /payments/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /categories/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /damageInventory/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /purchases/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /accounts/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /incomeCategories/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /subDbs/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /subDbShipments/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /subDbSettings/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /stockAdjustments/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /boms/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /productions/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /attendance/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /payroll/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /fixedAssets/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /loans/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /returns/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /activity_logs/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /transactions/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /expenses/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /supplierClaims/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /sales_report/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+    }
+
+    match /delivery_routes/{docId} {
+      allow get: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
+      allow list: if isAdmin() || isCompanyDocMember(existing());
+      allow create: if isValidId(docId) && isValidTenantDoc(incoming()) && isAuthorizedForCompany(incoming().companyId);
+      allow update: if isValidId(docId) && isValidTenantDoc(incoming()) && ((isAdmin() && (!('companyId' in existing()) || incoming().companyId == existing().companyId)) || (isCompanyDocMember(existing()) && incoming().companyId == existing().companyId));
+      allow delete: if isValidId(docId) && (isAdmin() || isCompanyDocMember(existing()));
     }
   }
 }

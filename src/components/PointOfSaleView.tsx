@@ -1,7 +1,6 @@
 import React, { useState, useMemo, useEffect } from "react";
 import { Plus, ShoppingBasket, Search, Trash2, Printer, CheckCircle, RotateCcw, AlertTriangle, UserCheck, Loader2, QrCode } from "lucide-react";
-import { recordStockMovement } from "../lib/inventoryEngine";
-import { MovementType } from "../lib/stockMovement";
+import { recordAssignmentStock } from "../lib/inventoryEngine";
 import { formatCurrency } from "../lib/utils";
 import { useFormAutoSave } from "../hooks/useFormAutoSave";
 import { useConfirm } from "../context/ConfirmContext";
@@ -381,18 +380,27 @@ export default function PointOfSaleView({
         // 1. Submit sale invoice
         await add(saleRecord);
 
-        // 2. Deduct product inventory stock (demanded + free quantities)
-        if (updateProduct) {
-          for (const item of totals.items) {
+        // 2. Deduct Fresh pool inventory atomically via Assignment (demanded + free quantities)
+        const posAssignItems = totals.items
+          .map(item => {
             const demandedAndFree = (Number(item.linePieces) || 0) + (Number(item.freeQty) || 0);
             const pObj = products.find(p => p.id === item.productId);
-            if (pObj) {
-              await updateProduct(item.productId, {
-                stock: (pObj.stock || 0) - demandedAndFree
-              });
-            }
-            await recordStockMovement(item.productId, 'SALES', -demandedAndFree, "POS_SALE_" + Date.now());
-          }
+            return {
+              productId: item.productId,
+              quantity: demandedAndFree,
+              unitCost: Number(pObj?.cost || 0),
+              unitPrice: Number(item.rate || pObj?.price || 0),
+            };
+          })
+          .filter(it => it.quantity > 0);
+
+        if (posAssignItems.length > 0) {
+          await recordAssignmentStock(posAssignItems, `POS_SALE_${Date.now()}`, "CONSUME_FRESH", {
+            referenceType: "pos_sale",
+            date: checkoutDate.split("T")[0],
+            createdBy: user?.email || "Staff",
+            allowNegativeFresh: true,
+          });
         }
 
         // 3. Log received payments
@@ -412,12 +420,7 @@ export default function PointOfSaleView({
           });
         }
 
-        // 4. Update customer ledger outstanding balance (Dues) if credit customer
-        if (selectedCustomer && updateCustomer && selectedCustomerObj) {
-          await updateCustomer(selectedCustomer, {
-            balance: (selectedCustomerObj.balance || 0) + dueAmount
-          });
-        }
+        // 4. Customer balance derives read-only from Universal Ledger (sale + payment entries)
 
         // 5. Open invoice printer modal
         setActiveReceipt({

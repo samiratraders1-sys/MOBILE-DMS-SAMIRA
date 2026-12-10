@@ -28,8 +28,10 @@ import {
 import toast from "react-hot-toast";
 import { formatCurrency } from "../lib/utils";
 import { jsPDF } from "jspdf";
-import { recordStockMovement } from "../lib/inventoryEngine";
-import { MovementType } from "../lib/stockMovement";
+import {
+  recordSubDbTransferStock,
+  recordSubDbReturnStock,
+} from "../lib/inventoryEngine";
 import { useConfirm } from "../context/ConfirmContext";
 
 interface SubDbViewProps {
@@ -614,12 +616,22 @@ export default function SubDbView({
         // 1) Write shipment invoice
         await addSubDbShipment(shipmentData);
 
-        // 2) Decrement from Inventory Stock
-        for (const item of draftCalculation.items) {
-          const prod = products.find(p => p.id === item.productId);
-          if (prod) {
-            await recordStockMovement(prod.id, 'SALES', -item.totalPieces, "SUBDB_SHIPMENT_" + Date.now());
-          }
+        // 2) Atomically transfer stock: Fresh -> SubDB pool
+        const transferItems = draftCalculation.items
+          .map((item: any) => ({
+            productId: item.productId,
+            quantity: Number(item.totalPieces || 0),
+            unitCost: Number(item.cost || 0),
+            unitPrice: Number(item.cost || 0),
+          }))
+          .filter((it: any) => it.productId && it.quantity > 0);
+
+        if (transferItems.length > 0) {
+          await recordSubDbTransferStock(transferItems, `SUBDB_SHIPMENT_${Date.now()}`, {
+            date: shipmentDate,
+            createdBy: user?.email || "Admin",
+            allowNegativeFresh: lowStockItems.length > 0,
+          });
         }
 
         // 3) Increase Sub-DB Outstanding balance (Sales/Shipment adds to ledger)
@@ -1022,12 +1034,20 @@ export default function SubDbView({
       recordName: `চালান #${sh.id.slice(0, 8)}`,
       onConfirm: async () => {
         try {
-          // 1) Refill inventories
-          for (const item of sh.items || []) {
-            const p = products.find(prod => prod.id === item.productId);
-            if (p) {
-              await recordStockMovement(p.id, 'RETURN', Number(item.totalPieces || 0), "REVERSE_SUBDB_SHIPMENT_" + sh.id);
-            }
+          // 1) Atomically return stock: SubDB -> Fresh pool
+          const returnItems = (sh.items || [])
+            .map((item: any) => ({
+              productId: item.productId,
+              quantity: Number(item.totalPieces || 0),
+              unitCost: Number(item.cost || 0),
+            }))
+            .filter((it: any) => it.productId && it.quantity > 0);
+
+          if (returnItems.length > 0) {
+            await recordSubDbReturnStock(returnItems, `REVERSE_SUBDB_SHIPMENT_${sh.id}`, {
+              createdBy: user?.email || "Admin",
+              allowLegacyPoolFallback: true,
+            });
           }
 
           // 2) Reduce Sub-DB balance

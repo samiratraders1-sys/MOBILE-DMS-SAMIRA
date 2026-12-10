@@ -1,57 +1,236 @@
 {
   "entities": {
-    "User": {
-      "title": "User",
-      "description": "User profile with role assignment.",
+    "Admin": {
+      "title": "Admin",
+      "description": "Verified system administrator registry document keyed by Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "description": "Firebase Auth UID" },
-        "name": { "type": "string", "description": "Full name" },
-        "email": { "type": "string", "description": "Email address" },
-        "roleId": { "type": "string", "description": "Reference to Roles collection" }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["uid", "name", "email", "roleId"]
+      "required": ["uid", "email"]
+    },
+    "Company": {
+      "title": "Company",
+      "description": "Tenant organization profile and enterprise settings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["active", "suspended", "inactive"] },
+        "email": { "type": "string", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["name", "status"]
+    },
+    "License": {
+      "title": "License",
+      "description": "Tenant software license record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "plan": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "suspended", "expired"] },
+        "type": { "type": "string", "maxLength": 64 },
+        "expiryDate": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["companyId", "status"]
+    },
+    "Subscription": {
+      "title": "Subscription",
+      "description": "Tenant billing subscription record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "suspended", "expired", "cancelled"] }
+      },
+      "required": ["companyId", "status"]
+    },
+    "User": {
+      "title": "User",
+      "description": "User profile with tenant companyId and role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "maxLength": 64 },
+        "roleId": { "type": "string", "maxLength": 64 },
+        "companyId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "name", "email", "companyId"]
     },
     "Role": {
       "title": "Role",
-      "description": "User role definition.",
+      "description": "RBAC role definition with allowed view and granular permissions.",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Role ID" },
-        "name": { "type": "string", "description": "Role name (e.g., Admin, DSR)" },
-        "permissions": { "type": "array", "description": "List of permission IDs", "format": "array" }
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "allowedViews": { "type": "array", "format": "array" },
+        "permissions": { "type": "array", "format": "array" }
       },
-      "required": ["id", "name", "permissions"]
+      "required": ["name"]
     },
     "Permission": {
       "title": "Permission",
-      "description": "Permission definition.",
+      "description": "Granular permission definition.",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "description": "Permission ID (e.g., pos_create)" },
-        "description": { "type": "string", "description": "Description of permission" }
+        "id": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 300 }
       },
       "required": ["id", "description"]
     },
-    "StockMovement": {
-      "title": "StockMovement",
-      "description": "Stock movement record",
+    "Product": {
+      "title": "Product",
+      "description": "Inventory SKU master with 5 stock pools (Fresh, Reserved, Damage, Claim, SubDB).",
       "type": "object",
       "properties": {
-        "productId": { "type": "string", "description": "ID of the product" },
-        "type": { "type": "string", "description": "Type of movement" },
-        "quantity": { "type": "number", "description": "Quantity moved" },
-        "referenceId": { "type": "string", "description": "ID of reference document" },
-        "date": { "type": "string", "description": "ISO date string" },
-        "timestamp": { "type": "number", "description": "Timestamp in milliseconds" }
+        "companyId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "price": { "type": "number" },
+        "stock": { "type": "number" }
       },
-      "required": ["productId", "type", "quantity", "referenceId", "date", "timestamp"]
+      "required": ["companyId", "name"]
+    },
+    "TenantDocument": {
+      "title": "TenantDocument",
+      "description": "Company-scoped operational record (routes, staff, summaries, customers, suppliers, orders, sales, purchases, accounts, subDbs, etc.).",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["companyId"]
+    },
+    "StockMovement": {
+      "title": "StockMovement",
+      "description": "Immutable 5-pool stock movement record (Fresh, Reserved, Damage, Claim, SubDB)",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "type": {
+          "type": "string",
+          "enum": ["Purchase", "Purchase Return", "Assignment", "Fresh Return", "Damage Return", "SubDB Transfer", "SubDB Return", "Supplier Return", "Adjustment"]
+        },
+        "stockType": { "type": "string", "enum": ["Fresh", "Reserved", "Damage", "Claim", "SubDB"] },
+        "quantity": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 200 },
+        "date": { "type": "string", "maxLength": 50 },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["companyId", "productId", "type", "stockType", "quantity", "referenceId", "date", "timestamp"]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Immutable Universal Ledger entry (Single Source of Truth).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "companyId": { "type": "string", "maxLength": 128 },
+        "ledgerType": { "type": "string", "enum": ["CUSTOMER", "SUPPLIER", "DSR", "MANAGER", "CASH", "CLAIM", "EXPENSE"] },
+        "partyId": { "type": "string", "maxLength": 200 },
+        "entryType": { "type": "string", "maxLength": 100 },
+        "debit": { "type": "number" },
+        "credit": { "type": "number" },
+        "referenceType": { "type": "string", "maxLength": 100 },
+        "referenceId": { "type": "string", "maxLength": 200 },
+        "approvalStatus": { "type": "string", "enum": ["Draft", "Submitted", "Verified", "Approved", "Posted", "Cancelled", "Reversed"] },
+        "date": { "type": "string", "maxLength": 40 },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["companyId", "ledgerType", "partyId", "entryType", "debit", "credit", "referenceType", "referenceId", "approvalStatus", "date", "timestamp"]
+    },
+    "SupplierClaim": {
+      "title": "SupplierClaim",
+      "description": "Supplier claim receivable lifecycle across 7 canonical claim types.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 100 },
+        "amount": { "type": "number" },
+        "date": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["companyId", "supplierId", "type", "amount", "date", "status"]
+    },
+    "PaymentCollection": {
+      "title": "PaymentCollection",
+      "description": "Customer collections, supplier payouts, and expense/other-income payments.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 40 },
+        "type": { "type": "string", "enum": ["in", "out"] },
+        "amount": { "type": "number" },
+        "accountId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["companyId", "date", "type", "amount", "accountId"]
+    },
+    "CashTransfer": {
+      "title": "CashTransfer",
+      "description": "Custody handover and fund transfer record.",
+      "type": "object",
+      "properties": {
+        "companyId": { "type": "string", "maxLength": 128 },
+        "date": { "type": "string", "maxLength": 40 },
+        "transferType": { "type": "string", "maxLength": 64 },
+        "amount": { "type": "number" },
+        "toAccountId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["companyId", "date", "transferType", "amount"]
     }
   },
   "firestore": {
+    "/admins/{uid}": { "schema": "Admin", "description": "Verified system admin registry" },
+    "/companies/{companyId}": { "schema": "Company", "description": "Tenant companies" },
+    "/licenses/{licenseId}": { "schema": "License", "description": "Tenant licenses" },
+    "/subscriptions/{subscriptionId}": { "schema": "Subscription", "description": "Tenant subscriptions" },
     "/users/{uid}": { "schema": "User", "description": "User profiles" },
-    "/roles/{roleId}": { "schema": "Role", "description": "Defined roles" },
+    "/roles/{roleId}": { "schema": "Role", "description": "Defined RBAC roles" },
     "/permissions/{permissionId}": { "schema": "Permission", "description": "Defined permissions" },
-    "/stockMovements/{id}": { "schema": "StockMovement", "description": "Stock movement records" }
+    "/products/{id}": { "schema": "Product", "description": "Product catalog & 5-pool inventory" },
+    "/routes/{id}": { "schema": "TenantDocument", "description": "Delivery routes" },
+    "/staff/{id}": { "schema": "TenantDocument", "description": "SR/DSR/Manager staff profiles" },
+    "/summaries/{id}": { "schema": "TenantDocument", "description": "Daily route loadsheets & settlements" },
+    "/customers/{id}": { "schema": "TenantDocument", "description": "Retailer customers" },
+    "/suppliers/{id}": { "schema": "TenantDocument", "description": "Distribution suppliers" },
+    "/orders/{id}": { "schema": "TenantDocument", "description": "SR sales orders" },
+    "/customerGroups/{id}": { "schema": "TenantDocument", "description": "Customer tier groups" },
+    "/sales/{id}": { "schema": "TenantDocument", "description": "Completed sales invoices" },
+    "/transfers/{id}": { "schema": "CashTransfer", "description": "Custody handover and inter-account cash transfers" },
+    "/payments/{id}": { "schema": "PaymentCollection", "description": "Customer collections, supplier payments, and expenses" },
+    "/categories/{id}": { "schema": "TenantDocument", "description": "Product categories" },
+    "/damageInventory/{id}": { "schema": "TenantDocument", "description": "Damage inventory records" },
+    "/purchases/{id}": { "schema": "TenantDocument", "description": "Supplier purchase invoices" },
+    "/accounts/{id}": { "schema": "TenantDocument", "description": "Cash, bKash, and bank accounts" },
+    "/incomeCategories/{id}": { "schema": "TenantDocument", "description": "Direct income categories" },
+    "/subDbs/{id}": { "schema": "TenantDocument", "description": "Sub-distributor profiles" },
+    "/subDbShipments/{id}": { "schema": "TenantDocument", "description": "Sub-DB stock dispatches" },
+    "/subDbSettings/{id}": { "schema": "TenantDocument", "description": "Sub-DB configuration" },
+    "/stockAdjustments/{id}": { "schema": "TenantDocument", "description": "Manual stock adjustments" },
+    "/boms/{id}": { "schema": "TenantDocument", "description": "Bill of materials" },
+    "/productions/{id}": { "schema": "TenantDocument", "description": "Production batches" },
+    "/attendance/{id}": { "schema": "TenantDocument", "description": "Staff attendance" },
+    "/payroll/{id}": { "schema": "TenantDocument", "description": "Staff payroll" },
+    "/fixedAssets/{id}": { "schema": "TenantDocument", "description": "Fixed assets" },
+    "/loans/{id}": { "schema": "TenantDocument", "description": "Business & staff loans" },
+    "/returns/{id}": { "schema": "TenantDocument", "description": "Purchase/Sales returns" },
+    "/activity_logs/{id}": { "schema": "TenantDocument", "description": "Audit activity trail" },
+    "/transactions/{id}": { "schema": "TenantDocument", "description": "Legacy sub-ledger transactions" },
+    "/expenses/{id}": { "schema": "TenantDocument", "description": "Operating expenses" },
+    "/supplierClaims/{id}": { "schema": "SupplierClaim", "description": "Supplier claim receivable records" },
+    "/ledger_entries/{id}": { "schema": "LedgerEntry", "description": "Immutable Universal Ledger entries" },
+    "/stockMovements/{id}": { "schema": "StockMovement", "description": "Immutable 5-pool stock movements" },
+    "/sales_report/{id}": { "schema": "TenantDocument", "description": "Order completion sales summaries" },
+    "/delivery_routes/{id}": { "schema": "TenantDocument", "description": "Legacy delivery routes cleanup collection" }
   }
 }

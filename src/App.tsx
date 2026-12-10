@@ -11,6 +11,7 @@ import { toast, Toaster } from "react-hot-toast";
 import { Menu, X, LayoutDashboard, Package, FileText, ShoppingCart, Users, Truck, LogIn, Wifi, WifiOff, Smartphone, Plus, Trash2, Loader2, Sparkles, DollarSign, Wallet, ShoppingBag, Keyboard, ShieldCheck, Camera, Check, Search, MoreVertical, ChevronDown } from "lucide-react";
 import { snapshotAll } from "./lib/snapshot";
 import { useLanguage } from "./context/LanguageContext";
+import { useCompany } from "./context/CompanyContext";
 import { performAppStorageCleanup, APP_VERSION } from "./lib/cleanup";
 import { calculateLedger, checkTransactionDrift } from "./utils/ledgerCalculator";
 import { recordStockMovement } from "./lib/inventoryEngine";
@@ -68,6 +69,7 @@ import { applyThemePalette } from "./lib/theme";
 
 export default function App() {
   const { language, setLanguage, t, formatNumber } = useLanguage();
+  const { companyId, loadingCompany } = useCompany();
 
   // Run IndexedDB and localStorage cache/schema cleanup on app mount
   useEffect(() => {
@@ -346,14 +348,14 @@ export default function App() {
 
   useEffect(() => {
     const isDemoMode = localStorage.getItem("demo_user_session") !== null;
-    if (user && !isDemoMode) {
+    if (user && !isDemoMode && !loadingCompany && companyId) {
       snapshotAll(); 
       const timer = setInterval(() => {
           snapshotAll();
       }, 5 * 60 * 1000);
       return () => clearInterval(timer);
     }
-  }, [user]);
+  }, [user, loadingCompany, companyId]);
 
   const products = useCollection<any>("products");
   const routes = useCollection<any>("routes");
@@ -649,6 +651,7 @@ export default function App() {
   const logAdminActivity = async (actionType: string, details: string) => {
     try {
       await addDoc(collection(db, "activity_logs"), {
+        companyId: companyId || localStorage.getItem("companyId") || "samira-traders",
         userEmail: user?.email || "unknown",
         userId: user?.uid || "unknown",
         actionType,

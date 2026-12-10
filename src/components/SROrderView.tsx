@@ -159,7 +159,7 @@ export default function SROrderView({
         phone: newCustPhone || "",
         address: newCustAddress || "",
         groupId: newCustGroup || "",
-        balance: 0,
+        openingBalance: 0,
         createdAt: new Date().toISOString()
       };
       if (addCustomer) {

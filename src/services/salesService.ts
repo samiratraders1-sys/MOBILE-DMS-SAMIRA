@@ -303,7 +303,7 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
 
     for (const [pId, agg] of consolidatedMap.entries()) {
       const prod = productsList.find((p: any) => p.id === pId);
-      const currentStock = Number(prod.stock ?? prod.quantity ?? 0);
+      const currentStock = Number(prod.freshStock ?? prod.stock ?? prod.quantity ?? 0);
 
       if (currentStock < agg.totalDeductQty) {
         throw new Error(`পণ্য '${agg.name}'-এর পর্যাপ্ত স্টক নেই! বর্তমান স্টক: ${currentStock}, প্রয়োজন: ${agg.totalDeductQty}। বিক্রয় বাতিল করা হয়েছে।`);
@@ -320,12 +320,42 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
       });
     }
 
-    // Apply updates atomically in demo mode
+    // Apply updates + canonical Assignment movements atomically in demo mode
+    const storedMovs = localStorage.getItem("demo_coll_stockMovements");
+    const movsList = storedMovs ? JSON.parse(storedMovs) : [];
+    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
+
     updates.forEach(u => {
       u.prod.stock = u.newStock;
+      u.prod.freshStock = u.newStock;
       u.prod.quantity = u.newStock;
+      movsList.unshift({
+        id: `sm_ord_${orderId}_${u.prod.id}`,
+        companyId,
+        entryKey: `order:${orderId}:assign:${u.prod.id}`,
+        productId: u.prod.id,
+        productName: u.prod.name || "",
+        type: "Assignment",
+        stockType: "Fresh",
+        fromPool: "Fresh",
+        toPool: "Customer",
+        quantity: -u.deductQty,
+        poolDeltas: { Fresh: -u.deductQty },
+        previousBalance: u.currentStock,
+        newBalance: u.newStock,
+        referenceType: "order_complete",
+        referenceId: orderId,
+        date: nowIso,
+        timestamp: nowTs,
+        isDamage: false,
+        unitCost: Number(u.prod.cost || 0),
+        unitPrice: u.price,
+        createdBy,
+      });
     });
     localStorage.setItem("demo_coll_products", JSON.stringify(productsList));
+    localStorage.setItem("demo_coll_stockMovements", JSON.stringify(movsList));
 
     // Update order status in demo storage
     if (ordIdx >= 0) {
@@ -357,6 +387,7 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
     localStorage.setItem("demo_coll_sales_report", JSON.stringify(reportsList));
 
     window.dispatchEvent(new CustomEvent("local-db-change", { detail: { collectionName: "products" } }));
+    window.dispatchEvent(new CustomEvent("local-db-change", { detail: { collectionName: "stockMovements" } }));
     window.dispatchEvent(new CustomEvent("local-db-change", { detail: { collectionName: "orders" } }));
     window.dispatchEvent(new CustomEvent("local-db-change", { detail: { collectionName: "sales_report" } }));
 
@@ -413,6 +444,7 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
       name: string;
       currentStock: number;
       totalDeductQty: number;
+      unitCost: number;
       unitPrice: number;
       subTotal: number;
     }>();
@@ -442,12 +474,13 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
         existing.totalDeductQty += lineQty;
         existing.subTotal += subTotal;
       } else {
-        const curStock = Number(prodData.stock ?? prodData.quantity ?? 0);
+        const curStock = Number(prodData.freshStock ?? prodData.stock ?? prodData.quantity ?? 0);
         consolidatedDeductions.set(pId, {
           ref: prodInfo.ref,
           name: prodData.name || item.name || "Product",
           currentStock: curStock,
           totalDeductQty: lineQty,
+          unitCost: Number(prodData.cost || 0),
           unitPrice,
           subTotal
         });
@@ -473,17 +506,47 @@ export async function completeSale(orderData: CompleteSaleOrderData): Promise<{
         currentStock: deduction.currentStock,
         deductQty: deduction.totalDeductQty,
         newStock: deduction.currentStock - deduction.totalDeductQty,
+        unitCost: deduction.unitCost,
         unitPrice: deduction.unitPrice,
         subTotal: deduction.subTotal
       });
     }
 
-    // Phase C: ইনভেন্টরি আপডেট (Writes)
+    // Phase C: ইনভেন্টরি আপডেট + ক্যানোনিকাল Assignment মুভমেন্ট লগ (Writes)
+    const nowIso = new Date().toISOString();
+    const nowTs = Date.now();
     for (const update of finalUpdates) {
       transaction.update(update.ref, {
         stock: update.newStock,
+        freshStock: update.newStock,
         quantity: update.newStock,
         updatedAt: serverTimestamp()
+      });
+
+      const movId = `sm_ord_${orderId}_${update.pId}`.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
+      const movRef = doc(db, "stockMovements", movId);
+      transaction.set(movRef, {
+        id: movRef.id,
+        companyId: companyId || "samira-traders",
+        entryKey: `order:${orderId}:assign:${update.pId}`,
+        productId: update.pId,
+        productName: update.name,
+        type: "Assignment",
+        stockType: "Fresh",
+        fromPool: "Fresh",
+        toPool: "Customer",
+        quantity: -update.deductQty,
+        poolDeltas: { Fresh: -update.deductQty },
+        previousBalance: update.currentStock,
+        newBalance: update.newStock,
+        referenceType: "order_complete",
+        referenceId: orderId,
+        date: nowIso,
+        timestamp: nowTs,
+        isDamage: false,
+        unitCost: update.unitCost,
+        unitPrice: update.unitPrice,
+        createdBy: createdBy || "Staff",
       });
     }
 

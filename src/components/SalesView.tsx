@@ -4,7 +4,14 @@ import { formatCurrency } from "../lib/utils";
 import ReportWrapper from "./ReportWrapper";
 import toast from "react-hot-toast";
 import MultiSelect from "./MultiSelect";
-import { recordStockMovement } from "../lib/inventoryEngine";
+import {
+  recordFreshReturnStock,
+  recordAssignmentStock,
+} from "../lib/inventoryEngine";
+import {
+  postLedgerEntries,
+  reverseLedgerEntriesByReference,
+} from "../lib/ledgerEngine";
 import { useConfirm } from "../context/ConfirmContext";
 import { useCompany } from "../context/CompanyContext";
 import { disableNetwork, enableNetwork } from "firebase/firestore";
@@ -23,6 +30,7 @@ interface SalesProps {
   update?: (id: string, item: any) => Promise<void>;
   updateProduct?: (id: string, item: any) => Promise<void>;
   updateCustomer?: (id: string, item: any) => Promise<void>;
+  ledgerEntries?: any[];
 }
 
 export default function SalesView({ 
@@ -37,7 +45,8 @@ export default function SalesView({
   remove, 
   update, 
   updateProduct, 
-  updateCustomer 
+  updateCustomer,
+  ledgerEntries = []
 }: SalesProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [filterStartDate, setFilterStartDate] = useState("");
@@ -621,24 +630,30 @@ export default function SalesView({
       onConfirm: async () => {
         try {
           if (sale.approved || sale.status === "paid") {
-            // Revert product stock
-            for (const item of sale.items || []) {
-                const prodId = item.productId || item.id;
-                if (prodId) {
-                  const qty = Number(item.qty || item.quantity) || 0;
-                  await recordStockMovement(prodId, 'RETURN', qty, sale.id);
-                }
+            // Revert product stock via Fresh Return
+            const returnItems = (sale.items || [])
+              .map((item: any) => ({
+                productId: item.productId || item.id,
+                quantity: (Number(item.qty || item.quantity) || 0) + (Number(item.freeQty) || 0),
+                unitPrice: Number(item.price || item.rate || 0),
+              }))
+              .filter((it: any) => it.productId && it.quantity > 0);
+
+            if (returnItems.length > 0) {
+              await recordFreshReturnStock(returnItems, sale.id, "FROM_CUSTOMER", {
+                referenceType: "sale_reversal",
+                createdBy: user?.email || "Admin",
+              });
             }
 
-            // Revert Customer Balance
-            if (updateCustomer && sale.customerId) {
-              const cust = customers.find(c => c.id === sale.customerId);
-              if (cust) {
-                await updateCustomer(cust.id, {
-                  balance: (cust.balance || 0) - (Number(sale.total) || 0)
-                });
-              }
-            }
+            // Reverse posted Universal Ledger entries (Delete Forbidden policy; customer balance is read-only derived)
+            await reverseLedgerEntriesByReference(
+              sale.id,
+              "বিক্রয় মেমো ডিলিট",
+              user?.email || "Admin",
+              ledgerEntries,
+              { companyId: sale.companyId || company?.id || "samira-traders" }
+            );
           }
 
           await remove(sale.id);
@@ -720,42 +735,71 @@ export default function SalesView({
 
       // Revert actions to apply new calculations if approved
       if (editingSale.approved || editingSale.status === "paid") {
-        // Revert old stocks
-        for (const item of editingSale.items || []) {
-            const prodId = item.productId || item.id;
-            if (prodId) {
-                const qty = Number(item.qty || item.quantity) || 0;
-                await recordStockMovement(prodId, 'RETURN', qty, editingSale.id);
-            }
+        // Revert old stocks via Fresh Return
+        const oldReturnItems = (editingSale.items || [])
+          .map((item: any) => ({
+            productId: item.productId || item.id,
+            quantity: Number(item.qty || item.quantity) || 0,
+            unitPrice: Number(item.price || item.rate || 0),
+          }))
+          .filter((it: any) => it.productId && it.quantity > 0);
+        if (oldReturnItems.length > 0) {
+          await recordFreshReturnStock(oldReturnItems, editingSale.id, "FROM_CUSTOMER", {
+            referenceType: "sale_edit_reverse",
+            createdBy: user?.email || "Admin",
+          });
         }
 
-        // Revert old customer balances
-        if (updateCustomer && editingSale.customerId) {
-          const oldCust = customers.find(c => c.id === editingSale.customerId);
-          if (oldCust) {
-            await updateCustomer(oldCust.id, {
-              balance: (oldCust.balance || 0) - (Number(editingSale.total) || 0)
-            });
-          }
+        // Reverse old Universal Ledger entries instead of directly overwriting customer.balance
+        await reverseLedgerEntriesByReference(
+          editingSale.id,
+          "বিক্রয় মেমো এডিট",
+          user?.email || "Admin",
+          ledgerEntries,
+          { companyId: editingSale.companyId || company?.id || "samira-traders" }
+        );
+
+        // Apply new stock deductions via Assignment
+        const newAssignItems = editItems
+          .map((item: any) => ({
+            productId: item.id || item.productId,
+            quantity: Number(item.qty) || 0,
+            unitPrice: Number(item.price || 0),
+          }))
+          .filter((it: any) => it.productId && it.quantity > 0);
+        if (newAssignItems.length > 0) {
+          await recordAssignmentStock(newAssignItems, editingSale.id, "CONSUME_FRESH", {
+            referenceType: "sale_edit",
+            date: editDate,
+            createdBy: user?.email || "Admin",
+            allowNegativeFresh: true,
+          });
         }
 
-        // Apply new stock deductions
-        for (const item of editItems) {
-            const prodId = item.id || item.productId;
-            if (prodId) {
-              const qty = Number(item.qty) || 0;
-              await recordStockMovement(prodId, 'SALES', -qty, editingSale.id);
-            }
-        }
-
-        // Apply new customer balances
-        if (updateCustomer && editCustomerId) {
+        // Post revised sale amount to Universal Ledger so read-only customer balance updates cleanly
+        if (editCustomerId && newTotal > 0) {
           const newCust = customers.find(c => c.id === editCustomerId);
-          if (newCust) {
-            await updateCustomer(newCust.id, {
-              balance: (newCust.balance || 0) + newTotal
-            });
-          }
+          const editTs = Date.now();
+          await postLedgerEntries([
+            {
+              id: `le_sale_edit_${editingSale.id}_${editTs}`,
+              entryKey: `sale_edit:${editingSale.id}:${editTs}`,
+              companyId: editingSale.companyId || company?.id || "samira-traders",
+              ledgerType: "CUSTOMER",
+              partyId: editCustomerId,
+              partyName: newCust?.name || editingSale.customerName || "Customer",
+              entryType: "SALE",
+              debit: newTotal,
+              credit: 0,
+              supplierId: "all",
+              referenceType: "sale",
+              referenceId: editingSale.id,
+              approvalStatus: "Posted",
+              date: editDate,
+              description: `সংশোধিত বিক্রয় মেমো (#${String(editingSale.id).slice(-4).toUpperCase()})`,
+              createdBy: user?.email || "Admin",
+            },
+          ]);
         }
       }
 

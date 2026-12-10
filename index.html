@@ -11,6 +11,9 @@
           if (saved === "dark") {
             document.documentElement.classList.add("dark");
           }
+          if ("caches" in window) {
+            caches.delete("samira-traders-v2.1.0").catch(function() {});
+          }
         } catch (e) {}
       })();
 

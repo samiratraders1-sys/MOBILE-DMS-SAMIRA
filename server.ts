@@ -37,6 +37,130 @@ async function startServer() {
     res.json({ status: "ok", time: new Date().toISOString() });
   });
 
+  // Direct Enterprise Document Downloads (bypasses SPA/SW fallback, no redirects)
+  const BLUEPRINT_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Final_Architecture_Blueprint_v1.0";
+  const BPD_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Business_Process_Documentation_v1.0";
+  const LPM_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Complete_Ledger_Posting_Matrix_v1.0";
+  const DBS_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Database_Build_Specification_v1.0";
+  const PBP_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_PostgreSQL_Build_Package_Plan_v1.0";
+  const POA_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Prisma_ORM_Architecture_v1.0";
+  const NBA_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_NestJS_Backend_Architecture_v1.0";
+  const BDR_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_Backend_Development_Roadmap_v1.0";
+  const ETL_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_ETL_Migration_Runbook_v1.0";
+  const QA_BASE = "MOBILE-DMS-SAMIRA_Enterprise_ERP_QA_and_UAT_Test_Strategy_v1.0";
+  const DOC_MIME: Record<string, string> = {
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    pdf: "application/pdf",
+    zip: "application/zip",
+  };
+
+  const serveDownloadFile = (baseName: string, ext: "docx" | "pdf" | "zip", res: express.Response) => {
+    const fileName = `${baseName}.${ext}`;
+    const candidates = [
+      path.join(process.cwd(), "public", "downloads", fileName),
+      path.join(process.cwd(), "docs", fileName),
+    ];
+    const targetPath = candidates.find((p) => fs.existsSync(p));
+    if (!targetPath) {
+      return res.status(404).json({ error: `Document file not found: ${fileName}` });
+    }
+    res.setHeader("Content-Type", DOC_MIME[ext]);
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    return res.sendFile(targetPath);
+  };
+
+  app.get("/api/downloads/blueprint.docx", (_req, res) => serveDownloadFile(BLUEPRINT_BASE, "docx", res));
+  app.get("/api/downloads/blueprint.pdf", (_req, res) => serveDownloadFile(BLUEPRINT_BASE, "pdf", res));
+  app.get("/api/downloads/blueprint.zip", (_req, res) => serveDownloadFile(BLUEPRINT_BASE, "zip", res));
+
+  app.get("/api/downloads/business-process.docx", (_req, res) => serveDownloadFile(BPD_BASE, "docx", res));
+  app.get("/api/downloads/business-process.pdf", (_req, res) => serveDownloadFile(BPD_BASE, "pdf", res));
+  app.get("/api/downloads/business-process.zip", (_req, res) => serveDownloadFile(BPD_BASE, "zip", res));
+
+  app.get("/api/downloads/ledger-matrix.docx", (_req, res) => serveDownloadFile(LPM_BASE, "docx", res));
+  app.get("/api/downloads/ledger-matrix.pdf", (_req, res) => serveDownloadFile(LPM_BASE, "pdf", res));
+  app.get("/api/downloads/ledger-matrix.zip", (_req, res) => serveDownloadFile(LPM_BASE, "zip", res));
+
+  app.get("/api/downloads/database-spec.docx", (_req, res) => serveDownloadFile(DBS_BASE, "docx", res));
+  app.get("/api/downloads/database-spec.pdf", (_req, res) => serveDownloadFile(DBS_BASE, "pdf", res));
+  app.get("/api/downloads/database-spec.zip", (_req, res) => serveDownloadFile(DBS_BASE, "zip", res));
+
+  app.get("/api/downloads/build-package-plan.docx", (_req, res) => serveDownloadFile(PBP_BASE, "docx", res));
+  app.get("/api/downloads/build-package-plan.pdf", (_req, res) => serveDownloadFile(PBP_BASE, "pdf", res));
+  app.get("/api/downloads/build-package-plan.zip", (_req, res) => serveDownloadFile(PBP_BASE, "zip", res));
+
+  app.get("/api/downloads/prisma-architecture.docx", (_req, res) => serveDownloadFile(POA_BASE, "docx", res));
+  app.get("/api/downloads/prisma-architecture.pdf", (_req, res) => serveDownloadFile(POA_BASE, "pdf", res));
+  app.get("/api/downloads/prisma-architecture.zip", (_req, res) => serveDownloadFile(POA_BASE, "zip", res));
+
+  app.get("/api/downloads/nestjs-architecture.docx", (_req, res) => serveDownloadFile(NBA_BASE, "docx", res));
+  app.get("/api/downloads/nestjs-architecture.pdf", (_req, res) => serveDownloadFile(NBA_BASE, "pdf", res));
+  app.get("/api/downloads/nestjs-architecture.zip", (_req, res) => serveDownloadFile(NBA_BASE, "zip", res));
+
+  app.get("/api/downloads/backend-roadmap.docx", (_req, res) => serveDownloadFile(BDR_BASE, "docx", res));
+  app.get("/api/downloads/backend-roadmap.pdf", (_req, res) => serveDownloadFile(BDR_BASE, "pdf", res));
+  app.get("/api/downloads/backend-roadmap.zip", (_req, res) => serveDownloadFile(BDR_BASE, "zip", res));
+
+  app.get("/api/downloads/etl-runbook.docx", (_req, res) => serveDownloadFile(ETL_BASE, "docx", res));
+  app.get("/api/downloads/etl-runbook.pdf", (_req, res) => serveDownloadFile(ETL_BASE, "pdf", res));
+  app.get("/api/downloads/etl-runbook.zip", (_req, res) => serveDownloadFile(ETL_BASE, "zip", res));
+
+  app.get("/api/downloads/qa-strategy.docx", (_req, res) => serveDownloadFile(QA_BASE, "docx", res));
+  app.get("/api/downloads/qa-strategy.pdf", (_req, res) => serveDownloadFile(QA_BASE, "pdf", res));
+  app.get("/api/downloads/qa-strategy.zip", (_req, res) => serveDownloadFile(QA_BASE, "zip", res));
+
+  app.get(`/downloads/${BLUEPRINT_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(BLUEPRINT_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${BPD_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(BPD_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${LPM_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(LPM_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${DBS_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(DBS_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${PBP_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(PBP_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${POA_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(POA_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${NBA_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(NBA_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${BDR_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(BDR_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${ETL_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(ETL_BASE, ext, res);
+  });
+
+  app.get(`/downloads/${QA_BASE}.:ext(docx|pdf|zip)`, (req, res) => {
+    const ext = req.params.ext as "docx" | "pdf" | "zip";
+    return serveDownloadFile(QA_BASE, ext, res);
+  });
+
   app.post("/api/log-error", (req, res) => {
     console.error("=== CLIENT-SIDE RUNTIME ERROR ===");
     console.error(JSON.stringify(req.body, null, 2));

@@ -2,7 +2,8 @@ import React, { useState, useMemo } from "react";
 import { Search, Plus, Trash2, AlertTriangle, CheckCircle, RefreshCw, FileText, Truck, ArrowRight, CornerDownLeft, Minus } from "lucide-react";
 import { formatCurrency } from "../lib/utils";
 import toast from "react-hot-toast";
-import { recordStockMovement } from "../lib/inventoryEngine";
+import { recordSupplierReturnStock } from "../lib/inventoryEngine";
+import { approveClaim, submitClaim } from "../lib/claimEngine";
 
 interface DamageViewProps {
   products: any[];
@@ -13,11 +14,14 @@ interface DamageViewProps {
     update: (id: string, item: any) => Promise<void>;
     remove: (id: string) => Promise<void>;
   };
+  addClaim?: (claim: any) => Promise<any>;
+  updateClaim?: (id: string, data: any) => Promise<void>;
+  ledgerEntries?: any[];
   user?: any;
   role?: string;
 }
 
-export default function DamageView({ products, suppliers, damageInventory, user, role }: DamageViewProps) {
+export default function DamageView({ products, suppliers, damageInventory, addClaim, updateClaim, ledgerEntries = [], user, role }: DamageViewProps) {
   const [activeTab, setActiveTab] = useState<"inventory" | "history">("inventory");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSupplierId, setSelectedSupplierId] = useState("");
@@ -159,7 +163,75 @@ export default function DamageView({ products, suppliers, damageInventory, user,
         });
       }
 
-      toast.success("কোম্পানি ড্যামেজ রিটার্ন সফলভাবে সম্পন্ন হয়েছে!");
+      await recordSupplierReturnStock(
+        selectedProductsToReturn.map(item => ({
+          productId: item.product.id,
+          quantity: Number(item.quantity),
+          unitCost: Number(item.product.cost || item.product.price || 0),
+        })),
+        batchId,
+        {
+          stockType: "Claim",
+          transitionMode: "TO_CLAIM",
+          date: returnDate,
+          reason: `Supplier damage return to Claim pool (${batchId})`,
+          createdBy: user?.email || "Manager",
+          allowLegacyPoolFallback: true,
+        }
+      );
+
+      // Automatically link to Claim Engine as Damage Claim Receivable Asset
+      if (addClaim) {
+        const supObj = suppliers.find(s => s.id === returnSupplier);
+        const supName = supObj?.company || supObj?.name || "Unknown Supplier";
+        const claimProducts = selectedProductsToReturn.map(item => ({
+          productId: item.product.id,
+          productName: item.product.name || "Product",
+          quantity: Number(item.quantity),
+          price: Number(item.product.cost || item.product.price || 0),
+        }));
+        const totalDamageVal = claimProducts.reduce(
+          (sum, it) => sum + Number(it.quantity) * Number(it.price),
+          0
+        );
+
+        if (totalDamageVal > 0) {
+          const createdClaimId = await submitClaim({
+            date: returnDate,
+            supplierId: returnSupplier,
+            supplierName: supName,
+            type: "Damage Claim",
+            amount: totalDamageVal,
+            description: `ড্যামেজ কোম্পানি রিটার্ন (${batchId})`,
+            productsList: claimProducts,
+            moveFromDamagePool: true,
+            createdBy: user?.email || "Manager",
+            addClaim,
+          });
+
+          if (createdClaimId && updateClaim) {
+            await approveClaim({
+              claim: {
+                id: createdClaimId,
+                date: returnDate,
+                supplierId: returnSupplier,
+                supplierName: supName,
+                type: "Damage Claim",
+                amount: totalDamageVal,
+                description: `ড্যামেজ কোম্পানি রিটার্ন (${batchId})`,
+                productsList: claimProducts,
+                moveFromDamagePool: true,
+                stockMovedToClaim: true,
+              },
+              actorEmail: user?.email || "Admin",
+              updateClaim,
+              existingLedgerEntries: ledgerEntries,
+            });
+          }
+        }
+      }
+
+      toast.success("কোম্পানি ড্যামেজ রিটার্ন ও ক্লেম রিসিভেবল সফলভাবে সম্পন্ন হয়েছে!");
       setShowReturnModal(false);
       setReturnSupplier("");
       setSelectedProductsToReturn([]);

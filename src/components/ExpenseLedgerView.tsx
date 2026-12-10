@@ -17,8 +17,9 @@ import {
   AlertCircle
 } from "lucide-react";
 import { formatCurrency } from "../lib/utils";
-import { PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip, BarChart, Bar, XAxis, YAxis, CartesianGrid } from "recharts";
+import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip } from "recharts";
 import toast from "react-hot-toast";
+import { getExpenseReportData } from "../lib/reportEngine";
 
 interface Expense {
   id: string;
@@ -34,6 +35,9 @@ interface Expense {
 
 interface ExpenseLedgerProps {
   expenses: Expense[];
+  payments?: any[];
+  summaries?: any[];
+  ledgerEntries?: any[];
   addExpense: (e: any) => Promise<void>;
   removeExpense?: (id: string) => Promise<void>;
   updateExpense?: (id: string, data: any) => Promise<void>;
@@ -57,6 +61,9 @@ const SOURCE_COLORS = {
 
 export default function ExpenseLedgerView({
   expenses = [],
+  payments = [],
+  summaries = [],
+  ledgerEntries = [],
   addExpense,
   removeExpense,
   updateExpense,
@@ -75,26 +82,28 @@ export default function ExpenseLedgerView({
   const [formDescription, setFormDescription] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Filtered expenses list
-  const filteredExpenses = useMemo(() => {
-    return expenses.filter(exp => {
-      if (activeSourceFilter !== "ALL" && exp.source !== activeSourceFilter) return false;
-      if (startDate && exp.date < startDate) return false;
-      if (endDate && exp.date > endDate) return false;
-      return true;
+  // Read-only Projection from Reporting Engine (Deduplicated & Approval-Gated for Totals)
+  const expenseProjection = useMemo(() => {
+    return getExpenseReportData({
+      expenses,
+      payments,
+      summaries,
+      ledgerEntries,
+      sourceFilter: activeSourceFilter,
+      startDate,
+      endDate,
+      includePendingInList: true,
     });
-  }, [expenses, activeSourceFilter, startDate, endDate]);
+  }, [expenses, payments, summaries, ledgerEntries, activeSourceFilter, startDate, endDate]);
 
-  // Statistics
-  const stats = useMemo(() => {
-    const total = filteredExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
-    const dsr = filteredExpenses.filter(e => e.source === "DSR").reduce((sum, e) => sum + Number(e.amount || 0), 0);
-    const manager = filteredExpenses.filter(e => e.source === "Manager").reduce((sum, e) => sum + Number(e.amount || 0), 0);
-    const office = filteredExpenses.filter(e => e.source === "Office").reduce((sum, e) => sum + Number(e.amount || 0), 0);
-    const salary = filteredExpenses.filter(e => e.source === "Salary").reduce((sum, e) => sum + Number(e.amount || 0), 0);
-    
-    return { total, dsr, manager, office, salary };
-  }, [filteredExpenses]);
+  const filteredExpenses = expenseProjection.rows;
+  const stats = {
+    total: expenseProjection.summary.totalExpense,
+    dsr: expenseProjection.summary.dsr,
+    manager: expenseProjection.summary.manager,
+    office: expenseProjection.summary.office,
+    salary: expenseProjection.summary.salary,
+  };
 
   // Pie chart data
   const pieChartData = useMemo(() => {
@@ -104,7 +113,7 @@ export default function ExpenseLedgerView({
       { name: "অফিস", value: stats.office },
       { name: "বেতন", value: stats.salary }
     ].filter(item => item.value > 0);
-  }, [stats]);
+  }, [stats.dsr, stats.manager, stats.office, stats.salary]);
 
   // Handle Save Expense Manual
   const handleSaveExpense = async (e: React.FormEvent) => {
@@ -396,7 +405,7 @@ export default function ExpenseLedgerView({
                             অনুমোদন দিন
                           </button>
                         )}
-                        {removeExpense && (
+                        {removeExpense && expenses.some(orig => orig.id === exp.id) && (
                           <button
                             onClick={() => handleDelete(exp.id)}
                             className="text-gray-400 hover:text-red-500 p-1 rounded transition-colors"

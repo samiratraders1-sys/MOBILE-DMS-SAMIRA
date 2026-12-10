@@ -20,6 +20,14 @@ import toast from "react-hot-toast";
 import { PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip } from "recharts";
 import VoiceNoteRecorder from "./VoiceNoteRecorder";
 
+import {
+  computeAccountBalancesFromLedger,
+  inferTransferType,
+  reconcileCashAndCustody,
+  validateTransferRequest,
+} from "../lib/collectionEngine";
+import type { CashTransferType } from "../types";
+
 const CHART_COLORS = ["#4F46E5", "#06B6D4", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6"];
 const TYPE_COLORS: Record<string, string> = {
   "Cash": "#F59E0B",           // Amber
@@ -39,9 +47,11 @@ interface FinanceProps {
   removePayment: (id: string) => Promise<void>;
   addTransfer: (t: any) => Promise<void>;
   updateTransfer: (id: string, t: any) => Promise<void>;
+  onReverseTransfer?: (id: string) => Promise<void>;
   role?: string;
   user?: any;
   addExpense?: (e: any) => Promise<void>;
+  ledgerEntries?: any[];
   
   // Dynamic accounts collection
   accounts: any[];
@@ -63,9 +73,11 @@ export default function FinanceView({
   removePayment, 
   addTransfer, 
   updateTransfer, 
+  onReverseTransfer,
   role, 
   user,
   accounts,
+  ledgerEntries = [],
   addAccount,
   updateAccount,
   removeAccount,
@@ -79,6 +91,8 @@ export default function FinanceView({
   const [showTransferModal, setShowTransferModal] = useState(false);
   const [showAddIncome, setShowAddIncome] = useState(false);
   const [incomeDescription, setIncomeDescription] = useState("");
+  const [transferStage, setTransferStage] = useState<CashTransferType | "AUTO">("AUTO");
+  const [transferCollectorId, setTransferCollectorId] = useState("");
   const [isSubmittingAccount, setIsSubmittingAccount] = useState(false);
   const [isSubmittingTransaction, setIsSubmittingTransaction] = useState(false);
   const [isInitializingDefaults, setIsInitializingDefaults] = useState(false);
@@ -132,71 +146,22 @@ export default function FinanceView({
       .reduce((acc, p) => acc + Number(p.total || 0), 0);
   }, [supplierPurchases, selectedInvoices]);
 
-  // Dynamic cash in hand calculation
-  const cashInHand = useMemo(() => {
-    // 1. All cash from settled summaries
-    const collection = summaries.filter(s => s.status === 'settled').reduce((acc, s) => {
-      const pmts = (s.payments || []).reduce((sum: number, p: any) => sum + toFloat(p.amount || 0), 0);
-      return acc + pmts;
-    }, 0);
-
-    // 2. Custom payment entries
-    const customIn = payments.filter(p => p.type === 'in').reduce((acc, p) => acc + toFloat(p.amount || 0), 0);
-    const customOut = payments.filter(p => p.type === 'out' || p.type === 'transfer').reduce((acc, p) => acc + toFloat(p.amount || 0), 0);
-
-    return collection + customIn - customOut;
-  }, [summaries, payments]);
-
-  // Detailed Ledger / Balance calculation per account with name-based deduplication
+  // Single Source of Truth account balances & custody pipeline from Universal Ledger (`ledger_entries`)
   const calculatedAccounts = useMemo(() => {
-    // Keep first unique account name to eliminate any duplicates reactively
-    const seenNames = new Set<string>();
-    const uniqueRawAccounts = (accounts || []).filter(acc => {
-      const nameKey = (acc.name || "").trim().toLowerCase();
-      if (seenNames.has(nameKey)) {
-        return false;
-      }
-      seenNames.add(nameKey);
-      return true;
+    return computeAccountBalancesFromLedger(ledgerEntries, accounts);
+  }, [ledgerEntries, accounts]);
+
+  const reconciliationSummary = useMemo(() => {
+    return reconcileCashAndCustody({
+      ledgerEntries,
+      accounts,
+      payments,
+      transfers,
+      summaries,
     });
+  }, [ledgerEntries, accounts, payments, transfers, summaries]);
 
-    return uniqueRawAccounts.map(acc => {
-      // Calculate dynamic transactions
-      const inPayments = payments
-        .filter(p => p.accountId === acc.id && p.type === "in")
-        .reduce((sum, p) => sum + toFloat(p.amount || 0), 0);
-
-      const outPayments = payments
-        .filter(p => p.accountId === acc.id && (p.type === "out" || p.category === "Supplier Payment"))
-        .reduce((sum, p) => sum + toFloat(p.amount || 0), 0);
-
-      const transfersIn = transfers
-        .filter(t => t.toAccountId === acc.id)
-        .reduce((sum, t) => sum + toFloat(t.amount || 0), 0);
-
-      const transfersOut = transfers
-        .filter(t => t.fromAccountId === acc.id)
-        .reduce((sum, t) => sum + toFloat(t.amount || 0), 0);
-
-      // Settle operations (add money to manager's cash box by default or target account)
-      let settlementsIn = 0;
-      if (acc.name && (acc.name.includes("ম্যানেজার") || acc.type === "Cash")) {
-        settlementsIn = summaries
-          .filter(s => s.status === 'settled')
-          .reduce((sum, s) => {
-            const sumPaid = (s.payments || []).reduce((val: number, p: any) => val + toFloat(p.amount || 0), 0);
-            return sum + sumPaid;
-          }, 0);
-      }
-
-      const balance = toFloat(acc.openingBalance || 0) + inPayments + transfersIn + settlementsIn - outPayments - transfersOut;
-
-      return {
-        ...acc,
-        balance
-      };
-    });
-  }, [accounts, payments, transfers, summaries]);
+  const cashInHand = reconciliationSummary.thresholdCheck.liquidCashInHand;
 
   // Data for visual account-wise balance distribution pie chart
   const pieChartData = useMemo(() => {
@@ -341,34 +306,62 @@ export default function FinanceView({
 
     const formData = new FormData(e.currentTarget);
     const amount = Number(formData.get("amount"));
-    const fromId = formData.get("fromAccountId") as string;
-    const toId = formData.get("toAccountId") as string;
-
-    if (fromId === toId) {
-      toast.error("একই অ্যাকাউন্টে ফান্ড স্থানান্তর করা যাবে না!");
-      return;
-    }
+    const fromId = (formData.get("fromAccountId") as string) || "";
+    const toId = (formData.get("toAccountId") as string) || "";
+    const collectorId = transferStage === "COLLECTOR_TO_MANAGER" ? transferCollectorId : "";
 
     const fromAcc = calculatedAccounts.find(a => a.id === fromId);
-    if (fromAcc && fromAcc.balance < amount) {
-      toast.error(`পর্যাপ্ত ব্যালেন্স নেই! ${fromAcc.name} এর বর্তমান ব্যালেন্স: ${formatCurrency(fromAcc.balance)}`);
+    const toAcc = calculatedAccounts.find(a => a.id === toId);
+    const resolvedType: CashTransferType =
+      transferStage === "AUTO"
+        ? inferTransferType({ fromAccount: fromAcc, toAccount: toAcc, collectorId: collectorId || undefined })
+        : transferStage;
+
+    const validation = validateTransferRequest({
+      transferType: resolvedType,
+      amount,
+      fromAccountId: resolvedType === "COLLECTOR_TO_MANAGER" ? undefined : fromId,
+      toAccountId: toId,
+      collectorId: collectorId || undefined,
+      accountSnapshots: calculatedAccounts,
+    });
+
+    if (!validation.valid) {
+      toast.error(validation.errors[0]);
       return;
     }
+
+    const requiresApproval = role !== "admin";
+    const collectorObj = collectorId ? staff.find(st => st.id === collectorId) : null;
 
     const data = {
       date: new Date().toISOString().split('T')[0],
       amount,
-      fromAccountId: fromId,
+      transferType: resolvedType,
+      fromAccountId: resolvedType === "COLLECTOR_TO_MANAGER" ? "" : fromId,
+      fromAccountName: resolvedType === "COLLECTOR_TO_MANAGER" ? (collectorObj?.name || "Collector") : (fromAcc?.name || ""),
       toAccountId: toId,
-      description: formData.get("description") as string || "ফান্ড ট্রান্সফার",
-      createdBy: user?.email || ""
+      toAccountName: toAcc?.name || "",
+      collectorId: collectorId || undefined,
+      collectorName: collectorObj?.name || undefined,
+      description: (formData.get("description") as string) || (resolvedType === "COLLECTOR_TO_MANAGER" ? "কালেক্টর ক্যাশ হ্যান্ডওভার" : "ফান্ড ট্রান্সফার"),
+      createdBy: user?.email || "",
+      approved: !requiresApproval,
+      status: requiresApproval ? "pending_approval" : "approved",
+      approvalStatus: requiresApproval ? "Submitted" : "Posted",
     };
 
     try {
       setIsSubmittingTransaction(true);
       await addTransfer(data);
       setShowTransferModal(false);
-      toast.success("ফান্ড সফলভাবে স্থানান্তর করা হয়েছে!");
+      setTransferStage("AUTO");
+      setTransferCollectorId("");
+      toast.success(
+        requiresApproval
+          ? "ফান্ড হ্যান্ডওভার / ট্রান্সফার প্রস্তাব অ্যাডমিন অনুমোদনের জন্য পাঠানো হয়েছে!"
+          : "ফান্ড সফলভাবে স্থানান্তর ও লেজারে পোস্ট করা হয়েছে!"
+      );
     } catch (err: any) {
       toast.error("ভুল হয়েছে: " + err.message);
     } finally {
@@ -520,6 +513,7 @@ export default function FinanceView({
       <div className="flex flex-wrap gap-2 p-1.5 bg-gray-100 w-fit rounded-2xl mb-4 shadow-inner">
          {([
            { id: "accounts", label: "একাউন্টস ও ব্যালেন্স" },
+           { id: "transfer", label: `হ্যান্ডওভার ও ট্রান্সফার (${transfers.length})` },
            { id: "others-income", label: "আদার্স ইনকাম (Others Income)" },
            { id: "all", label: "সকল লেনদেন তালিকা" },
            { id: "in", label: "জমা এন্ট্রি সমূহ" },
@@ -695,11 +689,74 @@ export default function FinanceView({
         </div>
       )}
 
-      {/* 2. All, in, out and Others Income lists */}
-      {activeTab !== "accounts" && (
+      {/* 2. Custody Handovers & Fund Transfers tab */}
+      {activeTab === "transfer" && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {transfers.map(tr => {
+            const fromLabel = tr.fromAccountName || calculatedAccounts.find(a => a.id === tr.fromAccountId)?.name || tr.collectorName || "কালেক্টর";
+            const toLabel = tr.toAccountName || calculatedAccounts.find(a => a.id === tr.toAccountId)?.name || "গন্তব্য হিসাব";
+            const isPending = tr.status === "pending_approval" || tr.approved === false;
+            const isReversed = tr.status === "reversed" || tr.status === "rejected";
+            return (
+              <div key={tr.id} className="bg-white p-6 rounded-3xl border border-[#E9ECEF] hover:shadow-lg transition-all flex flex-col justify-between">
+                <div>
+                  <div className="flex justify-between items-start mb-4">
+                    <div className="p-3 rounded-2xl bg-purple-50 text-purple-600">
+                      <ArrowRightLeft className="w-6 h-6" />
+                    </div>
+                    <div className="text-right flex flex-col items-end gap-1">
+                      <span className="text-xs text-gray-400 font-mono">{tr.date}</span>
+                      <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                        isReversed ? "bg-rose-100 text-rose-700" : isPending ? "bg-amber-100 text-amber-700" : "bg-emerald-100 text-emerald-700"
+                      }`}>
+                        {isReversed ? "রিভার্স / বাতিল" : isPending ? "অপেক্ষমান (Pending)" : "অনুমোদিত (Posted)"}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="mb-4">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-purple-600">
+                      {tr.transferType || "ACCOUNT_TRANSFER"}
+                    </span>
+                    <h4 className="font-extrabold text-gray-900 text-[15px] mt-1">
+                      {fromLabel} → {toLabel}
+                    </h4>
+                    <p className="text-xs text-gray-500 font-semibold mt-1">{tr.description || "ফান্ড ট্রান্সফার"}</p>
+                  </div>
+                </div>
+                <div className="flex justify-between items-center border-t pt-4 mt-4">
+                  <div>
+                    <span className="text-[10px] font-bold uppercase text-gray-400 block">পরিমাণ</span>
+                    <span className={`text-lg font-black ${isReversed ? "line-through text-gray-400" : "text-purple-700"}`}>
+                      {formatCurrency(tr.amount)}
+                    </span>
+                  </div>
+                  {role === "admin" && !isReversed && onReverseTransfer && (
+                    <button
+                      onClick={() => onReverseTransfer(tr.id)}
+                      className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px] font-bold cursor-pointer"
+                    >
+                      {isPending ? "বাতিল" : "রিভার্স"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+          {transfers.length === 0 && (
+            <div className="col-span-full py-20 text-center bg-white border border-dashed rounded-3xl text-gray-300">
+              কোনো ফান্ড ট্রান্সফার বা হ্যান্ডওভার রেকর্ড পাওয়া যায়নি
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3. All, in, out and Others Income lists */}
+      {activeTab !== "accounts" && activeTab !== "transfer" && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {filteredPayments.map(p => {
-            const accName = calculatedAccounts.find(a => a.id === p.accountId)?.name || "N/A";
+            const accName = calculatedAccounts.find(a => a.id === p.accountId)?.name || (p.custodyStage === "COLLECTOR" ? `কালেক্টর (${p.collectorName || "DSR"})` : "N/A");
+            const isPending = p.status === "pending_approval" || p.approved === false;
+            const isReversed = p.status === "reversed" || p.status === "rejected" || p.approvalStatus === "Reversed" || p.approvalStatus === "Cancelled";
             return (
               <div key={p.id} className="bg-white p-6 rounded-3xl border border-[#E9ECEF] hover:shadow-lg transition-all flex flex-col justify-between">
                 <div>
@@ -707,11 +764,16 @@ export default function FinanceView({
                      <div className={`p-3 rounded-2xl ${p.type === 'in' ? 'bg-green-50 text-green-600' : p.type === 'out' ? 'bg-red-50 text-red-600' : 'bg-blue-50 text-blue-600'}`}>
                         {p.type === 'in' ? <TrendingUp className="w-6 h-6" /> : p.type === 'out' ? <TrendingDown className="w-6 h-6" /> : <ArrowRightLeft className="w-6 h-6" />}
                      </div>
-                     <div className="text-right">
+                     <div className="text-right flex flex-col items-end gap-1">
                         <p className="text-xs text-gray-400 font-mono">{p.date}</p>
-                        {role === 'admin' && (
-                          <button onClick={() => removePayment(p.id)} title="মুছে দিন" className="mt-1 cursor-pointer">
-                            <Trash2 className="w-3 h-3 text-red-200 hover:text-red-500" />
+                        <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                          isReversed ? "bg-rose-100 text-rose-700" : isPending ? "bg-amber-100 text-amber-700" : "bg-emerald-100 text-emerald-700"
+                        }`}>
+                          {isReversed ? "রিভার্স / বাতিল" : isPending ? "অপেক্ষমান" : "Posted"}
+                        </span>
+                        {role === 'admin' && !isReversed && (
+                          <button onClick={() => removePayment(p.id)} title="রিভার্স / বাতিল করুন" className="mt-1 cursor-pointer text-[10px] font-bold text-rose-500 hover:underline">
+                            {isPending ? "বাতিল" : "রিভার্স"}
                           </button>
                         )}
                      </div>
@@ -729,7 +791,7 @@ export default function FinanceView({
                 </div>
                 <div className="flex justify-between items-center border-t pt-4 mt-4">
                    <span className="text-[10px] font-bold uppercase text-gray-400">টাকার পরিমাণ</span>
-                   <span className={`text-lg font-black ${p.type === 'in' ? 'text-green-600' : 'text-red-600'}`}>
+                   <span className={`text-lg font-black ${isReversed ? 'line-through text-gray-400' : p.type === 'in' ? 'text-green-600' : 'text-red-600'}`}>
                      {p.type === 'in' ? '+' : '-'}{formatCurrency(p.amount)}
                    </span>
                 </div>
@@ -952,20 +1014,52 @@ export default function FinanceView({
         </div>
       )}
 
-      {/* FUND TRANSFER (CASH TRANSFER) MODAL */}
+      {/* FUND TRANSFER (CASH TRANSFER & HANDOVER) MODAL */}
       {showTransferModal && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
            <div className="bg-white max-w-md w-full rounded-3xl p-8 shadow-2xl relative">
-              <h3 className="text-xl font-black mb-5 text-purple-900">অ্যাকাউন্ট ফান্ড স্থানান্তর (Transfer Fund)</h3>
+              <h3 className="text-xl font-black mb-5 text-purple-900">ক্যাশ হ্যান্ডওভার ও ফান্ড ট্রান্সফার</h3>
               <form onSubmit={handleAddTransfer} className="space-y-4">
                  <div>
-                    <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">উৎস অ্যাকাউন্ট (From Account)*</label>
-                    <select name="fromAccountId" required className="w-full p-3 border rounded-xl text-sm bg-white">
-                       {calculatedAccounts.map(a => (
-                         <option key={a.id} value={a.id}>{a.name} (বালঞ্চ: {formatCurrency(a.balance)})</option>
-                       ))}
+                    <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">ট্রান্সফারের ধরণ (Custody Stage)</label>
+                    <select
+                      value={transferStage}
+                      onChange={(e) => setTransferStage(e.target.value as any)}
+                      className="w-full p-3 border rounded-xl text-sm bg-white font-bold"
+                    >
+                      <option value="AUTO">অটো সনাক্তকরণ (Account-based)</option>
+                      <option value="COLLECTOR_TO_MANAGER">কালেক্টর / DSR → ম্যানেজার হ্যান্ডওভার</option>
+                      <option value="MANAGER_TO_ADMIN">ম্যানেজার ক্যাশ → অ্যাডমিন ভল্ট</option>
+                      <option value="MANAGER_TO_BANK">ম্যানেজার ক্যাশ → ব্যাংক ডিপোজিট</option>
+                      <option value="ADMIN_TO_BANK">অ্যাডমিন ক্যাশ → ব্যাংক ডিপোজিট</option>
+                      <option value="ACCOUNT_TRANSFER">অভ্যন্তরীণ অ্যাকাউন্ট ট্রান্সফার</option>
                     </select>
                  </div>
+                 {transferStage === "COLLECTOR_TO_MANAGER" ? (
+                   <div>
+                      <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">কালেক্টর / DSR নির্বাচন*</label>
+                      <select
+                        value={transferCollectorId}
+                        onChange={(e) => setTransferCollectorId(e.target.value)}
+                        required
+                        className="w-full p-3 border rounded-xl text-sm bg-white font-bold"
+                      >
+                        <option value="">কালেক্টর বাছাই করুন...</option>
+                        {staff.map(st => (
+                          <option key={st.id} value={st.id}>{st.name} ({st.role || "DSR"})</option>
+                        ))}
+                      </select>
+                   </div>
+                 ) : (
+                   <div>
+                      <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">উৎস অ্যাকাউন্ট (From Account)*</label>
+                      <select name="fromAccountId" required className="w-full p-3 border rounded-xl text-sm bg-white">
+                         {calculatedAccounts.map(a => (
+                           <option key={a.id} value={a.id}>{a.name} (বালঞ্চ: {formatCurrency(a.balance)})</option>
+                         ))}
+                      </select>
+                   </div>
+                 )}
                  <div>
                     <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">গন্তব্য অ্যাকাউন্ট (To Account)*</label>
                     <select name="toAccountId" required className="w-full p-3 border rounded-xl text-sm bg-white">
@@ -984,7 +1078,7 @@ export default function FinanceView({
                  </div>
                  <div className="flex gap-4 pt-5 border-t mt-6">
                     <button type="button" onClick={() => setShowTransferModal(false)} className="flex-1 border py-3.5 rounded-2xl text-xs font-bold cursor-pointer">বাতিল</button>
-                    <button type="submit" className="flex-1 bg-purple-650 text-white py-3.5 rounded-2xl text-xs font-bold cursor-pointer bg-purple-600">ট্রান্সফার নিশ্চিত করুন</button>
+                    <button type="submit" disabled={isSubmittingTransaction} className="flex-1 bg-purple-600 text-white py-3.5 rounded-2xl text-xs font-bold cursor-pointer disabled:opacity-50">ট্রান্সফার নিশ্চিত করুন</button>
                  </div>
               </form>
            </div>

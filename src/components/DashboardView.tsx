@@ -9,7 +9,8 @@ import { motion, AnimatePresence } from "motion/react";
 import { jsPDF } from "jspdf";
 import toast from "react-hot-toast";
 import { db } from "../lib/firebase";
-import { collection, getDocs } from "firebase/firestore";
+import { collection, getDocs, query, where } from "firebase/firestore";
+import { useCompany } from "../context/CompanyContext";
 import { calculateNetProfit } from "../utils/profitEngine";
 import { APP_VERSION } from "../lib/cleanup";
 
@@ -64,6 +65,7 @@ export default function DashboardView(props: DashboardProps) {
 
   const { setActiveView, role, allowedViews } = props;
   const { language, t, formatNumber } = useLanguage();
+  const { companyId } = useCompany();
   const [aiInsight, setAiInsight] = useState<string | null>(null);
   const [loadingAi, setLoadingAi] = useState(false);
   const [notificationPermissionGranted, setNotificationPermissionGranted] = useState(() => {
@@ -155,9 +157,12 @@ export default function DashboardView(props: DashboardProps) {
         "returns"
       ];
 
+      const activeCompanyId = companyId || localStorage.getItem("companyId") || "samira-traders";
       for (const colName of criticalCollections) {
         setExportBackupStatus(`ডাউনলোড হচ্ছে: ${colName}...`);
-        const colRef = collection(db, colName);
+        const colRef = colName === "roles"
+          ? collection(db, colName)
+          : query(collection(db, colName), where("companyId", "==", activeCompanyId));
         const querySnapshot = await getDocs(colRef);
         backupData[colName] = querySnapshot.docs.map(docSnap => ({
           id: docSnap.id,

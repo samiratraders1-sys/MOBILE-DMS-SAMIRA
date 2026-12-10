@@ -3,6 +3,7 @@ import { User, Phone, MapPin, Search, Plus, Trash2, Edit2 } from "lucide-react";
 import { Customer } from "../types";
 import toast from "react-hot-toast";
 import { formatCurrency } from "../lib/utils";
+import { generateCustomerLedger } from "../lib/ledgerEngine";
 
 interface CustomerManagementViewProps {
   customers: Customer[];
@@ -12,9 +13,10 @@ interface CustomerManagementViewProps {
   sales?: any[];
   payments?: any[];
   summaries?: any[];
+  ledgerEntries?: any[];
 }
 
-export default function CustomerManagementView({ customers, addCustomer, updateCustomer, removeCustomer, sales = [], payments = [], summaries = [] }: CustomerManagementViewProps) {
+export default function CustomerManagementView({ customers, addCustomer, updateCustomer, removeCustomer, sales = [], payments = [], summaries = [], ledgerEntries = [] }: CustomerManagementViewProps) {
   const [search, setSearch] = useState("");
   const [showAdd, setShowAdd] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
@@ -42,8 +44,12 @@ export default function CustomerManagementView({ customers, addCustomer, updateC
       todaysCreditSales += Number(s.totalCredits || 0);
     });
 
-    // Closing Due
-    const closingDue = (customers || []).reduce((acc: number, c: any) => acc + (Number(c.balance) || 0), 0);
+    // Closing Due (Read-Only from Universal Ledger + openingBalance)
+    const { byCustomer } = generateCustomerLedger(ledgerEntries, {});
+    const closingDue = (customers || []).reduce((acc: number, c: any) => {
+      const ledgerBal = byCustomer[c.id]?.balance || 0;
+      return acc + Number(c.openingBalance || 0) + ledgerBal;
+    }, 0);
 
     // Yesterday's Due = Closing Due - Today's Credit Sales + Today's Collection
     const yesterdaysDue = closingDue - todaysCreditSales + todaysCollection;
@@ -54,7 +60,7 @@ export default function CustomerManagementView({ customers, addCustomer, updateC
       todaysCreditSales,
       closingDue
     };
-  }, [customers, sales, payments, summaries]);
+  }, [customers, sales, payments, summaries, ledgerEntries]);
 
   const handleAddOrUpdate = async (e: React.FormEvent) => {
     e.preventDefault();

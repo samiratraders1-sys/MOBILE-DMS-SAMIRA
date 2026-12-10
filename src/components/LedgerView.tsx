@@ -34,7 +34,13 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { getGroupColors } from "../lib/utils";
-import { calculateRunningBalance, LedgerTransaction } from "../lib/ledgerEngine";
+import {
+  calculateRunningBalance,
+  generateCustomerLedger,
+  generateDsrLedger,
+  generateSupplierLedger,
+  LedgerTransaction,
+} from "../lib/ledgerEngine";
 import { calculateLedger } from "../utils/ledgerCalculator";
 import DailyClosingReportModal from "./DailyClosingReportModal";
 import HistoricalApprovalsModal from "./HistoricalApprovalsModal";
@@ -184,14 +190,17 @@ export default function LedgerView({
   const [inputFree, setInputFree] = useState("");
   const [saleDate, setSaleDate] = useState(new Date().toISOString().split("T")[0]);
 
-  // Calculate Party Balance dynamically from real ledger data,
-  // back-combining with database .balance or computed chronologically
+  // Calculate Party Balance dynamically read-only from Universal Ledger (`ledger_entries`) + openingBalance
   const enrichedParties = useMemo(() => {
     const list: any[] = [];
+    const { byCustomer } = generateCustomerLedger(transactions, { suppliers });
+    const { bySupplier } = generateSupplierLedger(transactions);
+    const { byDsr } = generateDsrLedger(transactions);
 
     // 1. Process Customers
     customers.forEach(c => {
-      const computedBalance = Number(c.balance) || 0;
+      const ledgerRec = byCustomer[c.id];
+      const computedBalance = Number(c.openingBalance || 0) + (ledgerRec ? ledgerRec.balance : 0);
 
       list.push({
         id: c.id,
@@ -207,7 +216,8 @@ export default function LedgerView({
 
     // 2. Process Suppliers
     suppliers.forEach(s => {
-      const computedBalance = Number(s.balance) || 0;
+      const ledgerRec = bySupplier[s.id];
+      const computedBalance = Number(s.openingBalance || 0) + (ledgerRec ? ledgerRec.balance : 0);
 
       list.push({
         id: s.id,
@@ -222,7 +232,8 @@ export default function LedgerView({
 
     // 3. Process Staff of Samira Traders
     staff.forEach(st => {
-      const computedBalance = Number(st.balance) || 0;
+      const dsrRec = byDsr[st.id];
+      const computedBalance = Number(st.openingBalance || 0) + (dsrRec ? dsrRec.balance : 0);
 
       list.push({
         id: st.id,
@@ -236,7 +247,7 @@ export default function LedgerView({
     });
 
     return list;
-  }, [customers, suppliers, staff, summaries, sales, payments, purchases]);
+  }, [customers, suppliers, staff, transactions]);
 
   // Handle active filters on parties list
   const filteredParties = useMemo(() => {
@@ -408,7 +419,7 @@ export default function LedgerView({
       transactions,
       suppliers,
       products,
-      0
+      Number(selectedPartyObj.raw?.openingBalance || 0)
     );
 
     // Map all active suppliers to guarantee they are displayed, even if 0 due
@@ -454,7 +465,7 @@ export default function LedgerView({
       transactions,
       suppliers,
       products,
-      0
+      Number(selectedPartyObj?.raw?.openingBalance || 0)
     );
 
     const finishedLogs = logs.map(item => {
@@ -530,7 +541,7 @@ export default function LedgerView({
         name: newPartyName.trim(),
         phone: newPartyPhone.trim(),
         address: newPartyAddress.trim(),
-        balance: opening,
+        openingBalance: opening,
         createdAt: new Date().toISOString()
       };
 
@@ -596,17 +607,7 @@ export default function LedgerView({
         throw new Error("addPayment callback missing");
       }
 
-      // Update local party schema balance
-      if (selectedPartyObj.type === "customer" && updateCustomer) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) - amount;
-        await updateCustomer(selectedPartyObj.id, { balance: newBal });
-      } else if (selectedPartyObj.type === "supplier" && updateSupplier) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) + amount;
-        await updateSupplier(selectedPartyObj.id, { balance: newBal });
-      } else if (selectedPartyObj.type === "staff" && updateStaff) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) + amount;
-        await updateStaff(selectedPartyObj.id, { balance: newBal });
-      }
+      // Party balance updates automatically via read-only Universal Ledger calculation upon payment posting
 
       toast.success("পেমেন্ট-ইন (টাকা জমা) সফলভাবে সম্পন্ন হয়েছে!");
       setPayAmount("");
@@ -652,17 +653,7 @@ export default function LedgerView({
         throw new Error("addPayment callback missing");
       }
 
-      // Update local supplier/customer balance
-      if (selectedPartyObj.type === "supplier" && updateSupplier) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) - amount;
-        await updateSupplier(selectedPartyObj.id, { balance: newBal });
-      } else if (selectedPartyObj.type === "customer" && updateCustomer) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) + amount;
-        await updateCustomer(selectedPartyObj.id, { balance: newBal });
-      } else if (selectedPartyObj.type === "staff" && updateStaff) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) - amount;
-        await updateStaff(selectedPartyObj.id, { balance: newBal });
-      }
+      // Party balance updates automatically via read-only Universal Ledger calculation upon payment posting
 
       toast.success("পেমেন্ট-আউট (টাকা পরিশোধ) সফল হয়েছে!");
       setPayAmount("");
@@ -709,26 +700,7 @@ export default function LedgerView({
         throw new Error("addPayment callback missing");
       }
 
-      // Update local party schema balance based on type and sign
-      if (selectedPartyObj.type === "customer") {
-        const change = isTypeIn ? -amount : amount;
-        if (updateCustomer) {
-          const newBal = (Number(selectedPartyObj.raw.balance) || 0) + change;
-          await updateCustomer(selectedPartyObj.id, { balance: newBal });
-        }
-      } else if (selectedPartyObj.type === "supplier") {
-        const change = isTypeIn ? amount : -amount;
-        if (updateSupplier) {
-          const newBal = (Number(selectedPartyObj.raw.balance) || 0) + change;
-          await updateSupplier(selectedPartyObj.id, { balance: newBal });
-        }
-      } else if (selectedPartyObj.type === "staff") {
-        const change = isTypeIn ? amount : -amount;
-        if (updateStaff) {
-          const newBal = (Number(selectedPartyObj.raw.balance) || 0) + change;
-          await updateStaff(selectedPartyObj.id, { balance: newBal });
-        }
-      }
+      // Party balance updates automatically via read-only Universal Ledger calculation upon adjustment posting
 
       toast.success("লেজার সমন্বয় সফলভাবে সম্পন্ন হয়েছে!");
       setAdjustAmount("");
@@ -779,11 +751,7 @@ export default function LedgerView({
         throw new Error("addPayment callback missing");
       }
 
-      // Update local party schema balance
-      if (updateCustomer) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) - amount;
-        await updateCustomer(selectedPartyObj.id, { balance: newBal });
-      }
+      // Party balance updates automatically via read-only Universal Ledger calculation upon quick-pay posting
 
       toast.success(`সফলভাবে সম্পূর্ণ বকেয়া ${showTk(amount)} কুইক পরিশোধ সম্পন্ন হয়েছে!`);
       setShowQuickPayConfirm(false);
@@ -901,27 +869,7 @@ export default function LedgerView({
         throw new Error("addSale callback not configured");
       }
 
-      // Deduct stock immediately in local DB
-      if (updateProduct) {
-        for (const item of saleItems) {
-          const prod = products.find(p => p.id === item.productId);
-          if (prod) {
-            const currentStock = Number(prod.stock) || 0;
-            const deduction = (Number(item.totalPieces) || 0) + (Number(item.freeQty) || 0);
-            const updatedStock = Math.max(0, currentStock - deduction);
-            await updateProduct(item.productId, {
-              stock: isNaN(updatedStock) ? 0 : updatedStock
-            });
-          }
-        }
-      }
-
-      // Increment customer outstanding balance (since it's unpaid credit sale)
-      if (selectedPartyObj.type === "customer" && updateCustomer) {
-        const newBal = (Number(selectedPartyObj.raw.balance) || 0) + netTotal;
-        await updateCustomer(selectedPartyObj.id, { balance: newBal });
-      }
-
+      // Approval Gate (Blueprint): Pending direct sales do not deduct Fresh stock or customer balance until approved in onApproveSale.
       toast.success(`সরাসরি বাকিতে পণ্য বিক্রয় সম্পন্ন! অনুমোদনের জন্য পেন্ডিং টেবে পাঠানো হয়েছে।`);
       setSaleItems([]);
       setShowDirectSaleModal(false);
@@ -2503,6 +2451,10 @@ export default function LedgerView({
         routes={routes}
         customers={customers}
         suppliers={suppliers}
+        ledgerEntries={transactions}
+        accounts={accounts}
+        payments={payments}
+        summaries={summaries}
       />
 
       <HistoricalApprovalsModal
