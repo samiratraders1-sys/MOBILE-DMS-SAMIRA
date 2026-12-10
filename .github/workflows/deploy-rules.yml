@@ -20,6 +20,7 @@ jobs:
           if [ "$HAS_SA" != "true" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "::notice::সিক্রেট সেট করা নেই — ডিপ্লয় স্কিপ করা হলো।"
+            exit 0
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
