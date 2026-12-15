@@ -25,7 +25,7 @@ Firebase-এর বদলে ব্যবহৃত হয়েছে **Express 
 cd samira-server
 cp .env.example .env        # .env পূরণ করুন
 npm install
-npm run db:init             # PostgreSQL স্কিমা তৈরি (psql লাগবে)
+npm run db:init             # PostgreSQL স্কিমা তৈরি
 npm run dev                 # ডেভেলপমেন্ট (tsx watch)
 ```
 
@@ -34,6 +34,44 @@ npm run dev                 # ডেভেলপমেন্ট (tsx watch)
 ```bash
 npm run build
 npm start
+```
+
+## ধাপে ধাপে ডেপ্লয় (কোডিং জানা লাগবে না)
+
+### অপশন ১ — ডকার দিয়ে নিজের সার্ভারে (সবচেয়ে সহজ)
+
+সার্ভারে Docker ইনস্টল থাকলে:
+
+```bash
+cd samira-server
+docker compose up --build -d
+```
+
+এতে PostgreSQL + সার্ভার একসাথে চালু হবে, স্কিমা নিজে থেকেই তৈরি হবে। অ্যাপ পাবেন `http://<সার্ভার-আইপি>:3001`-এ।
+
+### অপশন ২ — Supabase (ফ্রি) + Render/Railway (ফ্রি টিয়ার)
+
+1. [supabase.com](https://supabase.com)-এ ফ্রি অ্যাকাউন্ট খুলে একটি প্রজেক্ট তৈরি করুন।
+2. প্রজেক্টের **Database > Connection String** থেকে URI কপি করুন — এটিই `DATABASE_URL`।
+3. আপনার ফোনে `samira-server` ফোল্ডারটি থাকবে (এই রিপোজিটরির ভেতরেই)।
+4. [render.com](https://render.com)-এ **New Web Service** দিন, এই GitHub রিপোজিটরি যুক্ত করুন, Root Directory = `samira-server` দিন:
+   - Build Command: `npm install && npm run build`
+   - Start Command: `node dist/initDb.js && node dist/index.js`
+   - Environment Variables: `.env.example`-এর সব ভেরিয়েবল (DATABASE_URL = Supabase URI, JWT_SECRET = অন্তত ৩২ অক্ষরের এলোমেলো লেখা)।
+5. ডেপ্লয় শেষে Render-এর দেওয়া URL-ই আপনার নতুন সার্ভার।
+
+### নিরাপত্তা চেকলিস্ট (ডেপ্লয়ের আগে অবশ্যই)
+
+- [ ] `JWT_SECRET` অন্তত ৩২ অক্ষরের এলোমেলো মান (প্রোডাকশনে এটি না দিলে সার্ভার চালুই হবে না)
+- [ ] `CORS_ORIGINS`-এ `*` না রেখে আপনার অ্যাপের ডোমেইন (যেমন `https://samiratraders1-sys.github.io`)
+- [ ] `BOOTSTRAP_ADMIN_EMAILS`-এ শুধু আপনার ইমেইল
+- [ ] `.env` ফাইল কখনো GitHub-এ কমিট করবেন না (`.gitignore` এটি আটকে রাখে)
+
+## টেস্ট ও যাচাই
+
+```bash
+npm run typecheck   # টাইপ যাচাই
+npm test            # ১৮টি অটোমেটেড টেস্ট (auth, HTTP, নিরাপত্তা)
 ```
 
 ## পরিবেশ ভেরিয়েবল

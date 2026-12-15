@@ -74,8 +74,8 @@ authRouter.post('/register', asyncHandler(async (req: Request, res: Response) =>
 
 authRouter.post('/login', asyncHandler(async (req: Request, res: Response) => {
   const { email, password } = req.body ?? {};
-  if (typeof email !== 'string' || typeof password !== 'string') {
-    res.status(400).json({ error: 'Email and password are required' });
+  if (typeof email !== 'string' || !EMAIL_RE.test(email) || typeof password !== 'string' || !password) {
+    res.status(400).json({ error: 'A valid email and password are required' });
     return;
   }
   const rows = await query<UserRow>(

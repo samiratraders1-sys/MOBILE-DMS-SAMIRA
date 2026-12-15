@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS companies (
 
 CREATE TABLE IF NOT EXISTS users (
   id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email         CITEXT NOT NULL UNIQUE,
+  email         TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   name          TEXT NOT NULL DEFAULT '',
   role          TEXT NOT NULL DEFAULT 'sr'
@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS users (
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (lower(email));
 
 CREATE TABLE IF NOT EXISTS products (
   id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
