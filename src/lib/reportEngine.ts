@@ -689,8 +689,8 @@ export function getExpenseReportData(params: {
   (expenses || []).forEach((e: any) => {
     if (!e) return;
     if (e.status === "rejected" || e.status === "reversed") return;
-    if (e.refId && settledSummaryIds.has(e.refId)) return;
-    if (e.settlementManaged && e.source === "DSR") return;
+    if (e.refId && settledSummaryIds.has(e.refId) && !e.isGeneralDiscount) return;
+    if (e.settlementManaged && e.source === "DSR" && !e.isGeneralDiscount) return;
     if (e.source === "DSR" && NON_EXPENSE_DSR_CATEGORIES.has(e.category)) return;
     if (paymentFingerprints.has(String(e.id)) || (e.createdAt && paymentFingerprints.has(String(e.createdAt)))) {
       return;

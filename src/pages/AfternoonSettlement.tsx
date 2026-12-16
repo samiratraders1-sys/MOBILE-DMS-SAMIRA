@@ -52,13 +52,15 @@ interface AfternoonSettlementProps {
   routes?: any[];
   customers?: any[];
   suppliers?: any[];
+  accounts?: any[];
+  user?: any;
   updateSummary?: (id: string, data: any) => Promise<void>;
   updateCustomer?: (id: string, data: any) => Promise<void>;
   updateProduct?: (id: string, data: any) => Promise<void>;
   addDamage?: (item: any) => Promise<void>;
   addExpense?: (item: any) => Promise<void>;
   role?: string;
-  onApproveSettlement?: (id: string, forceSync?: boolean) => Promise<void>;
+  onApproveSettlement?: (id: string, forceSync?: boolean, overrideData?: any) => Promise<void>;
 }
 
 export default function AfternoonSettlementPage({
@@ -68,6 +70,7 @@ export default function AfternoonSettlementPage({
   routes = [],
   customers = [],
   suppliers = [],
+  user,
   updateSummary,
   onApproveSettlement
 }: AfternoonSettlementProps) {
@@ -142,6 +145,16 @@ export default function AfternoonSettlementPage({
   const currentSummary = useMemo(() => {
     return (summaries || []).find(s => s.id === selectedSummaryId) || activeSummaries[0] || null;
   }, [summaries, selectedSummaryId, activeSummaries]);
+
+  const getSummaryRouteName = (s: any): string => {
+    if (!s) return "সাধারণ রুট";
+    return s.routeName || routes.find((r) => r.id === s.routeId)?.name || "সাধারণ রুট";
+  };
+
+  const getSummaryDsrName = (s: any): string => {
+    if (!s) return "নির্ধারিত নেই";
+    return s.dsrName || staff.find((st) => st.id === (s.dsrId || s.srId))?.name || "নির্ধারিত নেই";
+  };
 
   // Loaded product IDs in this route
   const loadedProductIds = useMemo(() => {
@@ -275,19 +288,33 @@ export default function AfternoonSettlementPage({
   const handleSaveDraftOrSubmit = async (submitForApproval = false) => {
     if (!currentSummary || !updateSummary) return;
     try {
+      const normalizedCredits = (credits || []).map((c) => {
+        const supp = suppliers.find((s) => s.id === c.supplierId);
+        return {
+          ...c,
+          supplierId: c.supplierId || "all",
+          supplierName: c.supplierName || supp?.company || supp?.name || "সাধারণ",
+        };
+      });
+
       const payload: any = {
+        routeName: getSummaryRouteName(currentSummary),
+        dsrName: getSummaryDsrName(currentSummary),
+        items: calculations?.items || currentSummary.items || [],
         draftReturnQtys: returnQtys,
         damageItems: damageItems,
         freeItems: freeItems,
         discountItems: discountItems,
         expenses: expenses,
-        credits: credits,
+        credits: normalizedCredits,
         payments: payments,
         salesValue: calculations?.totalSalesValue || 0,
         totalDamageValue: calculations?.totalDamageValue || 0,
         totalFreeValue: calculations?.totalFreeValue || 0,
         totalDiscountValue: calculations?.totalDiscountValue || 0,
+        totalExpenses: calculations?.totalExpensesValue || 0,
         totalExpensesValue: calculations?.totalExpensesValue || 0,
+        totalCredits: calculations?.totalCreditsValue || 0,
         totalCreditsValue: calculations?.totalCreditsValue || 0,
         totalPayments: calculations?.totalPaymentsValue || 0,
         dsrPayable: calculations?.dsrPayable || 0,
@@ -296,6 +323,8 @@ export default function AfternoonSettlementPage({
         paidAmount: calculations?.totalPaymentsValue || 0,
         dueAmount: calculations?.dsrPayable || 0,
         shortBalance: calculations?.balance && calculations.balance < 0 ? Math.abs(calculations.balance) : 0,
+        settledByEmail: user?.email || currentSummary.settledByEmail || "",
+        settledByUserId: user?.uid || currentSummary.settledByUserId || "",
         status: submitForApproval ? "pending_approval" : (currentSummary.status || "open"),
         approved: submitForApproval ? false : (currentSummary.approved || false),
         updatedAt: new Date().toISOString()
@@ -305,7 +334,7 @@ export default function AfternoonSettlementPage({
       toast.success(submitForApproval ? "সেটেলমেন্ট জমা ও অনুমোদনের জন্য প্রেরিত হয়েছে" : "সেটেলমেন্ট ড্রাফট সংরক্ষিত হয়েছে");
 
       if (submitForApproval && onApproveSettlement) {
-        await onApproveSettlement(currentSummary.id, true);
+        await onApproveSettlement(currentSummary.id, true, payload);
       }
     } catch (err: any) {
       console.error("Error saving settlement:", err);
@@ -365,7 +394,7 @@ export default function AfternoonSettlementPage({
             >
               {activeSummaries.map(s => (
                 <option key={s.id} value={s.id}>
-                  রুট: {s.routeName || "সাধারণ রুট"} ({s.dsrName || "ডিএসআর"}) - [{s.status || 'open'}]
+                  রুট: {getSummaryRouteName(s)} ({getSummaryDsrName(s)}) - [{s.status || 'open'}]
                 </option>
               ))}
             </select>
@@ -405,10 +434,10 @@ export default function AfternoonSettlementPage({
               </div>
               <h2 className="text-lg sm:text-xl font-black mt-1.5 flex items-center gap-2">
                 <MapPin className="w-5 h-5 text-indigo-400 shrink-0" />
-                রুট: {currentSummary.routeName || "সাধারণ রুট"}
+                রুট: {getSummaryRouteName(currentSummary)}
               </h2>
               <p className="text-xs text-indigo-200 mt-1">
-                ডিএসআর (DSR): <strong className="text-white">{currentSummary.dsrName || "নির্ধারিত নেই"}</strong> | তারিখ: {currentSummary.date || today}
+                ডিএসআর (DSR): <strong className="text-white">{getSummaryDsrName(currentSummary)}</strong> | তারিখ: {currentSummary.date || today}
               </p>
             </div>
             
@@ -1333,8 +1362,8 @@ export default function AfternoonSettlementPage({
               <div className="text-center text-gray-600 text-[11px]">Evening Settlement Summary Sheet</div>
               <div className="border-t border-b border-gray-300 py-2 space-y-1">
                 <div>Date: {currentSummary.date || today}</div>
-                <div>Route: {currentSummary.routeName || "N/A"}</div>
-                <div>DSR: {currentSummary.dsrName || "N/A"}</div>
+                <div>Route: {getSummaryRouteName(currentSummary)}</div>
+                <div>DSR: {getSummaryDsrName(currentSummary)}</div>
               </div>
 
               <div className="space-y-1">

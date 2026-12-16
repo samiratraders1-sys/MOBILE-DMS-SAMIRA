@@ -8,13 +8,15 @@ interface SettlementProps {
   routes?: any[];
   customers?: any[];
   suppliers?: any[];
+  accounts?: any[];
+  user?: any;
   updateSummary?: (id: string, item: any) => Promise<void>;
   updateCustomer?: (id: string, item: any) => Promise<void>;
   updateProduct?: (id: string, item: any) => Promise<void>;
   addDamage?: (item: any) => Promise<void>;
   addExpense?: (item: any) => Promise<void>;
   role?: string;
-  onApproveSettlement?: (id: string, forceSync?: boolean) => Promise<void>;
+  onApproveSettlement?: (id: string, forceSync?: boolean, overrideData?: any) => Promise<void>;
 }
 
 export default function SettlementView({
@@ -24,6 +26,8 @@ export default function SettlementView({
   routes = [],
   customers = [],
   suppliers = [],
+  accounts = [],
+  user,
   updateSummary,
   updateCustomer,
   updateProduct,
@@ -40,6 +44,8 @@ export default function SettlementView({
       routes={routes}
       customers={customers}
       suppliers={suppliers}
+      accounts={accounts}
+      user={user}
       updateSummary={updateSummary}
       updateCustomer={updateCustomer}
       updateProduct={updateProduct}

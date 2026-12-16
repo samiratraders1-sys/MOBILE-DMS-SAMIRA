@@ -1,3 +1,5 @@
+import { doc, setDoc } from "firebase/firestore";
+import { db } from "./firebase";
 import type {
   ApprovalStatus,
   CashTransferRecord,
@@ -21,7 +23,67 @@ function roundCurrency(val: number): number {
 }
 
 function sanitizeId(raw: string): string {
-  return String(raw || "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return String(raw || "unknown").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
+}
+
+const isDemoModeActive = (): boolean =>
+  typeof window !== "undefined" && localStorage.getItem("demo_user_session") !== null;
+
+const getDefaultCompanyId = (): string => {
+  if (typeof window !== "undefined") {
+    const stored = localStorage.getItem("companyId");
+    if (stored && stored.trim()) return stored.trim();
+  }
+  return "samira-traders";
+};
+
+/**
+ * Deterministic idempotent document upsert (works in both Live Firestore and Demo mode).
+ * Prevents duplicate downstream records when a settlement or approval is re-run.
+ */
+export async function upsertCollectionDoc(
+  collectionName: string,
+  docId: string,
+  data: Record<string, any>,
+  options: { companyId?: string; isDemoMode?: boolean } = {}
+): Promise<string> {
+  const safeId = sanitizeId(docId);
+  const companyId = String(data?.companyId || options.companyId || getDefaultCompanyId());
+  const nowIso = new Date().toISOString();
+
+  const cleanPayload: Record<string, any> = {};
+  Object.entries(data || {}).forEach(([k, v]) => {
+    if (v !== undefined) cleanPayload[k] = v;
+  });
+  cleanPayload.companyId = companyId;
+  if (!cleanPayload.createdAt) cleanPayload.createdAt = nowIso;
+  cleanPayload.updatedAt = nowIso;
+
+  const useDemo = options.isDemoMode ?? isDemoModeActive();
+  if (useDemo) {
+    if (typeof window !== "undefined") {
+      const storageKey = `demo_coll_${collectionName}`;
+      const existingRaw = localStorage.getItem(storageKey);
+      const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+      const next = Array.isArray(existing) ? [...existing] : [];
+      const idx = next.findIndex((item) => item?.id === safeId);
+      const record = { id: safeId, ...cleanPayload };
+      if (idx >= 0) {
+        next[idx] = { ...next[idx], ...record };
+      } else {
+        next.unshift(record);
+      }
+      localStorage.setItem(storageKey, JSON.stringify(next));
+      window.dispatchEvent(new CustomEvent("local-db-change", { detail: { collectionName } }));
+    }
+    return safeId;
+  }
+
+  if (!db) {
+    throw new Error("Firestore is not initialized");
+  }
+  await setDoc(doc(db, collectionName, safeId), cleanPayload, { merge: true });
+  return safeId;
 }
 
 function normalizeDate(dateVal?: any): string {
@@ -69,17 +131,166 @@ export function deduplicateAccounts(accounts: any[] = []): any[] {
   });
 }
 
-export function classifyAccountRole(acc: any): "MANAGER" | "ADMIN" | "BANK" | "MOBILE" {
+export function classifyAccountRole(acc: any): "MANAGER" | "ADMIN" | "COLLECTOR" | "BANK" | "MOBILE" {
   const type = String(acc?.type || "Cash").toLowerCase();
   const name = String(acc?.name || "").toLowerCase();
+  const ownerRole = String(acc?.ownerRole || "").toLowerCase();
   if (type === "bank") return "BANK";
   if (type.includes("mobile") || name.includes("bkash") || name.includes("বিকাশ") || name.includes("nagad") || name.includes("নগদ")) {
     return "MOBILE";
   }
-  if (name.includes("অ্যাডমিন") || name.includes("admin") || name.includes("main cash") || name.includes("মেইন ক্যাশ")) {
+  if (ownerRole === "admin" || name.includes("অ্যাডমিন") || name.includes("admin") || name.includes("main cash") || name.includes("মেইন ক্যাশ")) {
     return "ADMIN";
   }
+  if (ownerRole === "manager" || name.includes("ম্যানেজার") || name.includes("manager")) {
+    return "MANAGER";
+  }
+  if (ownerRole === "collector" || name.includes("কালেক্টর") || name.includes("collector") || (acc?.ownerEmail && !name.includes("ম্যানেজার") && !name.includes("manager"))) {
+    return "COLLECTOR";
+  }
   return "MANAGER";
+}
+
+export function findManagerCashAccount(accounts: any[] = []): any | undefined {
+  const uniqueAccounts = deduplicateAccounts(accounts);
+  return (
+    uniqueAccounts.find((a) => (a.type || "Cash") === "Cash" && classifyAccountRole(a) === "MANAGER") ||
+    uniqueAccounts.find((a) => (a.type || "Cash") === "Cash")
+  );
+}
+
+export function findAdminCashAccount(accounts: any[] = []): any | undefined {
+  const uniqueAccounts = deduplicateAccounts(accounts);
+  return uniqueAccounts.find((a) => (a.type || "Cash") === "Cash" && classifyAccountRole(a) === "ADMIN");
+}
+
+/**
+ * Ensures any payment-receiving user (Admin, Manager, Collector/Staff) has ONE single Cash account
+ * linked deterministically to their user identity, and returns it.
+ */
+export async function resolveOrCreateUserCashAccount(params: {
+  userEmail?: string;
+  userId?: string;
+  userName?: string;
+  role?: string;
+  accounts?: any[];
+  companyId?: string;
+  isDemoMode?: boolean;
+}): Promise<{ accountId: string; accountName: string; role: "MANAGER" | "ADMIN" | "COLLECTOR" }> {
+  const uniqueAccounts = deduplicateAccounts(params.accounts || []);
+  const emailLower = String(params.userEmail || "").trim().toLowerCase();
+  const uid = String(params.userId || "").trim();
+  const roleLower = String(params.role || "").trim().toLowerCase();
+
+  // 1. Exact owner match on Cash account
+  const owned = uniqueAccounts.find((a) => {
+    if ((a.type || "Cash") !== "Cash") return false;
+    const accEmail = String(a.ownerEmail || "").trim().toLowerCase();
+    const accUid = String(a.ownerUserId || "").trim();
+    return (uid && accUid && accUid === uid) || (emailLower && accEmail && accEmail === emailLower);
+  });
+  if (owned) {
+    const r = classifyAccountRole(owned);
+    return {
+      accountId: owned.id,
+      accountName: owned.name || owned.id,
+      role: r === "ADMIN" || r === "COLLECTOR" ? r : "MANAGER",
+    };
+  }
+
+  // 2. Role-level canonical single Cash box for Admin / Manager
+  if (roleLower === "admin") {
+    const adminAcc = findAdminCashAccount(uniqueAccounts);
+    if (adminAcc) {
+      return { accountId: adminAcc.id, accountName: adminAcc.name, role: "ADMIN" };
+    }
+    const adminId = "cash_admin_main";
+    const adminName = "অ্যাডমিন মেইন ক্যাশ";
+    await upsertCollectionDoc(
+      "accounts",
+      adminId,
+      {
+        name: adminName,
+        type: "Cash",
+        ownerRole: "admin",
+        ownerEmail: emailLower || undefined,
+        ownerUserId: uid || undefined,
+        openingBalance: 0,
+        currentBalance: 0,
+        remarks: "অ্যাডমিন একক ক্যাশ অ্যাকাউন্ট",
+      },
+      { companyId: params.companyId, isDemoMode: params.isDemoMode }
+    );
+    return { accountId: adminId, accountName: adminName, role: "ADMIN" };
+  }
+
+  if (roleLower === "manager") {
+    const mgrAcc = uniqueAccounts.find(
+      (a) => (a.type || "Cash") === "Cash" && classifyAccountRole(a) === "MANAGER"
+    );
+    if (mgrAcc) {
+      return { accountId: mgrAcc.id, accountName: mgrAcc.name, role: "MANAGER" };
+    }
+    const mgrId = "cash_manager_main";
+    const mgrName = "ম্যানেজার ক্যাশ";
+    await upsertCollectionDoc(
+      "accounts",
+      mgrId,
+      {
+        name: mgrName,
+        type: "Cash",
+        ownerRole: "manager",
+        ownerEmail: emailLower || undefined,
+        ownerUserId: uid || undefined,
+        openingBalance: 0,
+        currentBalance: 0,
+        remarks: "ম্যানেজার একক ক্যাশ অ্যাকাউন্ট",
+      },
+      { companyId: params.companyId, isDemoMode: params.isDemoMode }
+    );
+    return { accountId: mgrId, accountName: mgrName, role: "MANAGER" };
+  }
+
+  // 3. Payment-receiving non-manager/non-admin user (Collector / DSR / Cashier)
+  const identityKey = emailLower || uid;
+  if (identityKey) {
+    const userAccId = `cash_user_${sanitizeId(identityKey)}`;
+    const existingById = uniqueAccounts.find((a) => a.id === userAccId);
+    if (existingById) {
+      return {
+        accountId: existingById.id,
+        accountName: existingById.name,
+        role: "COLLECTOR",
+      };
+    }
+    const displayLabel = String(params.userName || (emailLower ? emailLower.split("@")[0] : uid) || "কালেক্টর").trim();
+    const accName = `${displayLabel} ক্যাশ`;
+    await upsertCollectionDoc(
+      "accounts",
+      userAccId,
+      {
+        name: accName,
+        type: "Cash",
+        ownerRole: "collector",
+        ownerEmail: emailLower || undefined,
+        ownerUserId: uid || undefined,
+        ownerName: displayLabel,
+        openingBalance: 0,
+        currentBalance: 0,
+        remarks: "ইউজার / কালেকশন একক ক্যাশ অ্যাকাউন্ট",
+      },
+      { companyId: params.companyId, isDemoMode: params.isDemoMode }
+    );
+    return { accountId: userAccId, accountName: accName, role: "COLLECTOR" };
+  }
+
+  // Fallback to manager cash
+  const fallbackMgr = findManagerCashAccount(uniqueAccounts);
+  return {
+    accountId: fallbackMgr?.id || "cash",
+    accountName: fallbackMgr?.name || "ম্যানেজার ক্যাশ",
+    role: "MANAGER",
+  };
 }
 
 /**
@@ -96,11 +307,11 @@ export function resolveCashAccountId(rawAccountId: string | undefined, accounts:
   const lower = raw.toLowerCase();
   const managerAcc = uniqueAccounts.find((a) => {
     const n = String(a.name || "").toLowerCase();
-    return (a.type || "Cash") === "Cash" && (n.includes("ম্যানেজার") || n.includes("manager"));
+    return (a.type || "Cash") === "Cash" && (a.ownerRole === "manager" || n.includes("ম্যানেজার") || n.includes("manager"));
   });
   const adminAcc = uniqueAccounts.find((a) => {
     const n = String(a.name || "").toLowerCase();
-    return (a.type || "Cash") === "Cash" && (n.includes("অ্যাডমিন") || n.includes("admin"));
+    return (a.type || "Cash") === "Cash" && (a.ownerRole === "admin" || n.includes("অ্যাডমিন") || n.includes("admin"));
   });
   const firstCash = uniqueAccounts.find((a) => (a.type || "Cash") === "Cash");
   const firstBank = uniqueAccounts.find((a) => a.type === "Bank");
@@ -133,7 +344,9 @@ export interface AccountBalanceSnapshot {
   type: string;
   accountNo: string;
   remarks: string;
-  role: "MANAGER" | "ADMIN" | "BANK" | "MOBILE";
+  role: "MANAGER" | "ADMIN" | "COLLECTOR" | "BANK" | "MOBILE";
+  ownerEmail?: string;
+  ownerUserId?: string;
   openingBalance: number;
   inflow: number;
   outflow: number;
@@ -174,6 +387,8 @@ export function computeAccountBalancesFromLedger(
       accountNo: acc.accountNo || "",
       remarks: acc.remarks || "",
       role: classifyAccountRole(acc),
+      ownerEmail: acc.ownerEmail,
+      ownerUserId: acc.ownerUserId,
       openingBalance,
       inflow,
       outflow,
@@ -421,7 +636,13 @@ export function generateCashBook(params: {
 
   // Custody Pipeline Summary (Collector -> Manager -> Admin -> Bank)
   const dsrLedger = generateDsrLedger(ledgerEntries, { endDate: selectedDate });
-  const collectorHolding = Math.max(0, roundCurrency(dsrLedger.netBalance));
+  const collectorAccBalance = allSnapshots
+    .filter((a) => a.role === "COLLECTOR")
+    .reduce((s, a) => s + a.balance, 0);
+  const collectorLegacyCash = dsrLedger.entries
+    .filter((e) => e.entryType === "COLLECTION" || e.entryType === "MANAGER_HANDOVER")
+    .reduce((s, e) => s + (e.debit - e.credit), 0);
+  const collectorHolding = Math.max(0, roundCurrency(collectorAccBalance + Math.max(0, collectorLegacyCash)));
 
   const managerAccBalance = allSnapshots
     .filter((a) => a.role === "MANAGER")
@@ -490,8 +711,8 @@ export function validateCollectionInput(params: {
   const errors: string[] = [];
   if (!params.customerId) errors.push("কাস্টমার নির্বাচন করা আবশ্যক।");
   if (!Number.isFinite(params.amount) || params.amount <= 0) errors.push("কালেকশনের পরিমাণ শূন্যের চেয়ে বেশি হতে হবে।");
-  if (params.custodyStage === "COLLECTOR" && !params.collectorId) {
-    errors.push("কালেক্টর / DSR কাস্টডি নির্বাচন করলে কালেক্টর বাছাই করা আবশ্যক।");
+  if (params.custodyStage === "COLLECTOR" && !params.collectorId && !params.accountId) {
+    errors.push("কালেক্টর / DSR কাস্টডি নির্বাচন করলে কালেক্টর বা কালেকশন অ্যাকাউন্ট বাছাই করা আবশ্যক।");
   }
   if (params.custodyStage !== "COLLECTOR" && !params.accountId) {
     errors.push("জমা অ্যাকাউন্ট নির্বাচন করা আবশ্যক।");
@@ -553,7 +774,7 @@ export function buildCollectionLedgerEntries(params: {
     debit: 0,
     credit: amt,
     supplierId: supplierId || "all",
-    accountId: custodyStage === "COLLECTOR" ? undefined : accountId,
+    accountId: accountId || undefined,
     paymentMethod: method,
     referenceType: "payment",
     referenceId: paymentId,
@@ -566,9 +787,9 @@ export function buildCollectionLedgerEntries(params: {
     approvedAt: new Date().toISOString(),
   });
 
-  // Leg 2: Custody Holding along Customer -> Collector -> Manager -> Admin -> Bank
-  if (custodyStage === "COLLECTOR" && collectorId) {
-    // Cash held physically by Collector / DSR; NOT yet in Manager/Admin Cash Box
+  // Leg 2: Custody Holding along Customer -> Collector Cash/DSR -> Manager -> Admin -> Bank
+  if (custodyStage === "COLLECTOR" && (!accountId || accountId === "cash") && collectorId) {
+    // Legacy DSR physical cash holding without dedicated cash account
     entries.push({
       id: `le_pay_${sanitizeId(paymentId)}_collector`,
       entryKey: `payment:${paymentId}:collector`,
@@ -591,7 +812,7 @@ export function buildCollectionLedgerEntries(params: {
       approvedAt: new Date().toISOString(),
     });
   } else {
-    // Direct to Manager Cash Box, Admin Cash Box, or Bank/Mobile account
+    // Direct to User/Collector Single Cash Account, Manager Cash Box, Admin Cash Box, or Bank/Mobile
     entries.push({
       id: `le_pay_${sanitizeId(paymentId)}_cash`,
       entryKey: `payment:${paymentId}:cash`,
@@ -652,9 +873,14 @@ export async function approvePaymentWithLedger(params: {
   accounts: any[];
   actorEmail: string;
   updatePayment: (id: string, data: any) => Promise<void>;
+  allowAlreadyApproved?: boolean;
+  skipUpdatePayment?: boolean;
 }): Promise<void> {
-  const { payment, customers, suppliers, staff, accounts, actorEmail, updatePayment } = params;
-  if (!payment?.id || payment.approved === true || payment.status === "approved" || payment.status === "reversed") {
+  const { payment, customers, suppliers, staff, accounts, actorEmail, updatePayment, allowAlreadyApproved = false, skipUpdatePayment = false } = params;
+  if (!payment?.id || payment.status === "reversed") {
+    return;
+  }
+  if (!allowAlreadyApproved && (payment.approved === true || payment.status === "approved")) {
     return;
   }
 
@@ -673,9 +899,10 @@ export async function approvePaymentWithLedger(params: {
   if (amount > 0) {
     if (custObj) {
       if (isIn) {
+        const accRole = accObj ? classifyAccountRole(accObj) : undefined;
         const custodyStage: CollectionCustodyStage =
           payment.custodyStage ||
-          (payment.collectorId ? "COLLECTOR" : accObj && classifyAccountRole(accObj) === "BANK" ? "BANK" : accObj && classifyAccountRole(accObj) === "ADMIN" ? "ADMIN" : "MANAGER");
+          (accRole === "COLLECTOR" ? "COLLECTOR" : accRole === "BANK" ? "BANK" : accRole === "ADMIN" ? "ADMIN" : payment.collectorId ? "COLLECTOR" : "MANAGER");
         const collectorObj = payment.collectorId ? staff.find((st) => st.id === payment.collectorId) : null;
 
         ledgerBatch.push(
@@ -769,8 +996,8 @@ export async function approvePaymentWithLedger(params: {
 
     // Physical Cash/Bank impact for non-customer-in or non-collector payments
     const alreadyAddedCash = ledgerBatch.some((e) => e.ledgerType === "CASH");
-    const isCollectorHeld = Boolean(custObj && isIn && payment.custodyStage === "COLLECTOR");
-    if (!alreadyAddedCash && !isCollectorHeld && payment.method !== "Adjustment") {
+    const isLegacyCollectorWithoutAccount = Boolean(custObj && isIn && payment.custodyStage === "COLLECTOR" && (!resolvedAccId || resolvedAccId === "cash") && payment.collectorId);
+    if (!alreadyAddedCash && !isLegacyCollectorWithoutAccount && payment.method !== "Adjustment") {
       const isOthersIncome = payment.category === "Others Income";
       ledgerBatch.push({
         id: `le_pay_${sanitizeId(payment.id)}_cash`,
@@ -800,13 +1027,15 @@ export async function approvePaymentWithLedger(params: {
     await postLedgerEntries(ledgerBatch);
   }
 
-  await updatePayment(payment.id, {
-    status: "approved",
-    approved: true,
-    approvalStatus: "Posted" as ApprovalStatus,
-    approvedBy: actorEmail,
-    approvedAt: new Date().toISOString(),
-  });
+  if (!skipUpdatePayment) {
+    await updatePayment(payment.id, {
+      status: "approved",
+      approved: true,
+      approvalStatus: "Posted" as ApprovalStatus,
+      approvedBy: actorEmail,
+      approvedAt: new Date().toISOString(),
+    });
+  }
 }
 
 export async function cancelOrReversePayment(params: {
@@ -862,6 +1091,8 @@ export function inferTransferType(params: {
   const fromRole = params.fromAccount ? classifyAccountRole(params.fromAccount) : "MANAGER";
   const toRole = params.toAccount ? classifyAccountRole(params.toAccount) : "ADMIN";
 
+  if (fromRole === "COLLECTOR" && toRole === "MANAGER") return "COLLECTOR_TO_MANAGER";
+  if (fromRole === "COLLECTOR" && toRole === "ADMIN") return "COLLECTOR_TO_MANAGER";
   if (fromRole === "MANAGER" && toRole === "ADMIN") return "MANAGER_TO_ADMIN";
   if (fromRole === "MANAGER" && (toRole === "BANK" || toRole === "MOBILE")) return "MANAGER_TO_BANK";
   if (fromRole === "ADMIN" && (toRole === "BANK" || toRole === "MOBILE")) return "ADMIN_TO_BANK";
@@ -883,7 +1114,7 @@ export function validateTransferRequest(params: {
   }
 
   if (params.transferType === "COLLECTOR_TO_MANAGER") {
-    if (!params.collectorId) errors.push("কালেক্টর / DSR নির্বাচন করা আবশ্যক।");
+    if (!params.collectorId && !params.fromAccountId) errors.push("কালেক্টর বা কালেকশন ক্যাশ অ্যাকাউন্ট নির্বাচন করা আবশ্যক।");
     if (!params.toAccountId) errors.push("গন্তব্য ম্যানেজার ক্যাশ অ্যাকাউন্ট নির্বাচন করা আবশ্যক।");
   } else {
     if (!params.fromAccountId) errors.push("উৎস অ্যাকাউন্ট নির্বাচন করা আবশ্যক।");
@@ -944,7 +1175,30 @@ export function buildTransferLedgerEntries(params: {
   const isBankDeposit = transferType === "MANAGER_TO_BANK" || transferType === "ADMIN_TO_BANK";
 
   if (transferType === "COLLECTOR_TO_MANAGER") {
-    if (collectorId) {
+    if (fromAccountId) {
+      entries.push({
+        id: `le_tr_${sanitizeId(transferId)}_cash_out`,
+        entryKey: `transfer:${transferId}:out`,
+        companyId,
+        ledgerType: "CASH",
+        partyId: fromAccountId,
+        partyName: fromAccountName || collectorName || "Collector Cash",
+        entryType: "MANAGER_HANDOVER",
+        debit: 0,
+        credit: amt,
+        accountId: fromAccountId,
+        paymentMethod: "Cash",
+        referenceType: "transfer",
+        referenceId: transferId,
+        approvalStatus: "Posted",
+        date,
+        timestamp: ts,
+        description: description || `কালেকশন হ্যান্ডওভার → ${toAccountName || "ম্যানেজার ক্যাশ"}`,
+        createdBy: actor,
+        approvedBy: actor,
+        approvedAt: new Date().toISOString(),
+      });
+    } else if (collectorId) {
       entries.push({
         id: `le_tr_${sanitizeId(transferId)}_dsr_out`,
         entryKey: `transfer:${transferId}:dsr_out`,
@@ -1264,7 +1518,13 @@ export function reconcileCashAndCustody(params: {
   const accountBalanceDrift = roundCurrency(totalLedgerCashAndBank - totalStoredCashAndBank);
 
   const dsrLedger = generateDsrLedger(ledgerEntries, { endDate: selectedDate });
-  const collectorHolding = Math.max(0, roundCurrency(dsrLedger.netBalance));
+  const collectorAccBalance = snapshots
+    .filter((a) => a.role === "COLLECTOR")
+    .reduce((s, a) => s + a.balance, 0);
+  const collectorLegacyCash = dsrLedger.entries
+    .filter((e) => e.entryType === "COLLECTION" || e.entryType === "MANAGER_HANDOVER")
+    .reduce((s, e) => s + (e.debit - e.credit), 0);
+  const collectorHolding = Math.max(0, roundCurrency(collectorAccBalance + Math.max(0, collectorLegacyCash)));
   const managerHolding = roundCurrency(
     snapshots.filter((a) => a.role === "MANAGER").reduce((s, a) => s + a.balance, 0)
   );

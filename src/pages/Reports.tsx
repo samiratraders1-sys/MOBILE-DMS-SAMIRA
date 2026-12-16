@@ -17,6 +17,7 @@ import {
   getDamageAndMovementReportData,
   getExpenseReportData,
 } from "../lib/reportEngine";
+import { mergeCanonicalAndLegacyLedger } from "../lib/ledgerEngine";
 
 interface ReportsPageProps {
   sales?: any[];
@@ -60,7 +61,10 @@ export default function ReportsPage({
     endDate: new Date().toISOString().split("T")[0],
   });
 
-  const canonicalLedger = ledgerEntries.length > 0 ? ledgerEntries : transactions;
+  const canonicalLedger = useMemo(
+    () => mergeCanonicalAndLegacyLedger(ledgerEntries, transactions),
+    [ledgerEntries, transactions]
+  );
 
   // Read-only Projections from Enterprise Reporting Engine (Zero local calculations)
   const salesProjection = useMemo(

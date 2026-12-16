@@ -10,6 +10,7 @@ interface PnLProps {
   summaries: any[];
   products: any[];
   subDbShipments?: any[];
+  expenses?: any[];
 }
 
 // এই ক্যাটাগরিগুলো আয় নয় — কাস্টমারের বাকির কালেকশন (বিক্রয়ে আগেই গোনা) বা শর্ট-সমন্বয়
@@ -26,7 +27,7 @@ const NON_INCOME_CATEGORIES = [
 ];
 
 // Helper to calculate PnL for a specific range
-const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], products: any[], subDbShipments: any[], startDate: string, endDate: string) => {
+const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], products: any[], subDbShipments: any[], expenses: any[], startDate: string, endDate: string) => {
     // FIX: তারিখ দিন-স্তরে (YYYY-MM-DD) normalize — নাহলে ISO টাইমস্ট্যাম্প (যেমন POS বিক্রয়) শেষ তারিখের সীমায় বাদ পড়ে
     const dayOf = (d: any): string => String(d || "").slice(0, 10);
 
@@ -68,7 +69,7 @@ const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], p
         // Lookup product cost in catalog
         const pId = item.id || item.productId;
         const catalogProd = products.find((p: any) => p.id === pId);
-        const buyCost = Number(catalogProd?.cost || item.cost || 0);
+        const buyCost = Number(catalogProd?.costPrice ?? catalogProd?.cost ?? item.cost ?? 0);
 
         totalSalesRevenue += qty * sellPrice;
         totalCOGS += qty * buyCost;
@@ -98,16 +99,27 @@ const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], p
 
         const sellPrice = Number(item.price || 0);
         const catalogProd = products.find((p: any) => p.id === item.productId);
-        const buyCost = Number(catalogProd?.cost || item.cost || 0);
+        const buyCost = Number(catalogProd?.costPrice ?? catalogProd?.cost ?? item.cost ?? 0);
 
         totalSalesRevenue += netSold * sellPrice;
         totalCOGS += netSold * buyCost;
       });
     });
 
-    // 3. Process Payments into Other Incomes and Business Expenses
+    // 3. Process Payments & Shared Expenses into Other Incomes and Business Expenses
     const expenseByCategory: Record<string, number> = {};
     const incomeByCategory: Record<string, number> = {};
+
+    // 3a) Route-level expenses from Settled Summaries
+    const settledSummaryIds = new Set(filteredSummaries.map((s) => s.id));
+    filteredSummaries.forEach(s => {
+      (s.expenses || []).forEach((ex: any) => {
+        const amt = Number(ex.amount || 0);
+        if (amt <= 0) return;
+        const cat = String(ex.category || ex.title || ex.type || "DSR রুট খরচ");
+        expenseByCategory[cat] = (expenseByCategory[cat] || 0) + amt;
+      });
+    });
 
     filteredPayments.forEach(p => {
       const amount = Number(p.amount || 0);
@@ -124,6 +136,21 @@ const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], p
         if (NON_INCOME_CATEGORIES.includes(p.category)) return;
         incomeByCategory[p.category || "অন্যান্য সাধারণ আয়"] = (incomeByCategory[p.category || "অন্যান্য সাধারণ আয়"] || 0) + amount;
       }
+    });
+
+    // 3b) Dedicated Expenses collection (incl. General Discount; deduplicated against summaries & payments)
+    (expenses || []).forEach((e: any) => {
+      if (!e || e.status === "rejected" || e.status === "reversed" || e.approved === false) return;
+      const eDate = dayOf(e.date || e.createdAt);
+      if (eDate < startDate || eDate > endDate) return;
+      if (e.refId && settledSummaryIds.has(e.refId) && !e.isGeneralDiscount) return;
+      if (e.settlementManaged && e.source === "DSR" && !e.isGeneralDiscount) return;
+      const alreadyInPay = filteredPayments.some(p => p.id === e.id || (p.createdAt && e.createdAt && p.createdAt === e.createdAt));
+      if (alreadyInPay) return;
+      const amt = Number(e.amount || 0);
+      if (amt <= 0) return;
+      const cat = String(e.category || "অন্যান্য খরচ");
+      expenseByCategory[cat] = (expenseByCategory[cat] || 0) + amt;
     });
 
     // 4. Calculate Sub-DB Shipments Net Profit in date range
@@ -164,13 +191,13 @@ const calculatePnLForRange = (sales: any[], payments: any[], summaries: any[], p
     };
 }
 
-export default function ProfitLossView({ sales = [], purchases = [], payments = [], summaries = [], products = [], subDbShipments = [] }: PnLProps) {
+export default function ProfitLossView({ sales = [], purchases = [], payments = [], summaries = [], products = [], subDbShipments = [], expenses = [] }: PnLProps) {
   const [startDate, setStartDate] = useState(new Date().toISOString().split('T')[0]);
   const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
 
   const pnlSummary = useMemo(() => {
-    return calculatePnLForRange(sales, payments, summaries, products, subDbShipments, startDate, endDate);
-  }, [sales, summaries, payments, products, startDate, endDate, subDbShipments]);
+    return calculatePnLForRange(sales, payments, summaries, products, subDbShipments, expenses, startDate, endDate);
+  }, [sales, summaries, payments, products, startDate, endDate, subDbShipments, expenses]);
 
   const trendData = useMemo(() => {
     const data = [];
@@ -180,11 +207,11 @@ export default function ProfitLossView({ sales = [], purchases = [], payments = 
         const month = date.toISOString().slice(0, 7);
         const start = `${month}-01`;
         const end = new Date(date.getFullYear(), date.getMonth() + 1, 0).toISOString().split('T')[0];
-        const res = calculatePnLForRange(sales, payments, summaries, products, subDbShipments, start, end);
+        const res = calculatePnLForRange(sales, payments, summaries, products, subDbShipments, expenses, start, end);
         data.push({ month: date.toLocaleString('default', { month: 'short' }), profit: res.netProfit });
     }
     return data;
-  }, [sales, summaries, payments, products, subDbShipments]);
+  }, [sales, summaries, payments, products, subDbShipments, expenses]);
 
   const handleDownloadExcel = () => {
     const headers = ["বিবরণ (Particulars)", "পরিমাণ (Amount)"];

@@ -338,6 +338,13 @@ export async function syncExistingToTransactions(
   // 1. Process Sales (Customer purchases)
   (sales || []).forEach(sale => {
     if (!sale || !sale.id || !sale.customerId) return;
+    if (
+      sale.type === "customer_due_settlement" &&
+      sale.refId &&
+      (existingTx || []).some((tx) => String(tx?.id || "").startsWith(`SETTLE_${sale.refId}_CUST_`))
+    ) {
+      return;
+    }
     const supplierTotals: Record<string, number> = {};
     (sale.items || []).forEach((item: any) => {
       const p = productMap.get(item.productId || item.id);
@@ -375,7 +382,7 @@ export async function syncExistingToTransactions(
         partyType: "customer",
         type: "sale",
         amount: saleTotal,
-        supplierId: "all",
+        supplierId: sale.supplierId || "all",
         date: sale.date ? sale.date.split("T")[0] : new Date().toISOString().split("T")[0],
         description: `পণ্য বিক্রয় (POS/রুট)`,
         refId: sale.id,

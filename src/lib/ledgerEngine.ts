@@ -705,6 +705,40 @@ export async function reverseLedgerEntriesByReference(
   });
 }
 
+export function mergeCanonicalAndLegacyLedger(
+  ledgerEntries: any[] = [],
+  legacyTransactions: any[] = []
+): LedgerEntry[] {
+  const canonical: LedgerEntry[] = [];
+  const coveredKeys = new Set<string>();
+  const coveredSettlementRefs = new Set<string>();
+
+  (ledgerEntries || []).forEach((raw) => {
+    const entry = normalizeLedgerEntry(raw);
+    if (!entry) return;
+    canonical.push(entry);
+    if (entry.referenceId) {
+      coveredKeys.add(`${entry.referenceId}::${entry.ledgerType}::${entry.partyId}`);
+      if (entry.referenceType === "settlement") {
+        coveredSettlementRefs.add(`${entry.referenceId}::${entry.ledgerType}`);
+      }
+    }
+  });
+
+  (legacyTransactions || []).forEach((raw) => {
+    const entry = normalizeLedgerEntry(raw);
+    if (!entry) return;
+    const refId = entry.referenceId;
+    if (refId) {
+      if (coveredKeys.has(`${refId}::${entry.ledgerType}::${entry.partyId}`)) return;
+      if (coveredSettlementRefs.has(`${refId}::${entry.ledgerType}`)) return;
+    }
+    canonical.push(entry);
+  });
+
+  return canonical;
+}
+
 // ============================================================================
 // READ-ONLY UNIVERSAL LEDGER GENERATORS
 // ============================================================================

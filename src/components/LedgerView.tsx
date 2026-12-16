@@ -473,9 +473,10 @@ export default function LedgerView({
       if (type === "customer") {
         isDebit = item.type === "sale" || item.type === "payment_out" || (item.type === "opening" && item.amount > 0);
       } else if (type === "supplier") {
-        isDebit = item.type === "payment_out" || item.type === "return" || (item.type === "opening" && item.amount < 0);
+        isDebit = item.type === "payment_out" || item.type === "return" || ["free_claim", "promo_claim", "damage_claim", "price_support"].includes(item.type) || (item.type === "opening" && item.amount < 0);
       } else if (type === "staff") {
-        isDebit = item.type === "payment_out" || item.type === "purchase";
+        const tLower = String(item.type || "").toLowerCase();
+        isDebit = tLower === "sale" || tLower === "short" || tLower === "due" || tLower === "debit" || tLower === "advance_used" || tLower === "payment_out" || tLower === "purchase";
       }
 
       return {

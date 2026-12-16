@@ -144,10 +144,15 @@ export default function LoadingView({
       return;
     }
     
+    const routeObj = routes.find((r) => r.id === selectedRoute);
+    const dsrObj = staff.find((s) => s.id === selectedDSR);
+
     const summaryData = {
       date,
       routeId: selectedRoute,
+      routeName: routeObj?.name || "",
       dsrId: selectedDSR,
+      dsrName: dsrObj?.name || "",
       status: "open",
       items: cart,
       expenses: [],

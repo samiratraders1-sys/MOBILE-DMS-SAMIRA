@@ -173,8 +173,12 @@ export function calculateNetProfit({
       }
     });
 
-  // 3. Add new shared expenses collection entries (avoiding double counting if they are also in filteredPayments)
+  // 3. Add new shared expenses collection entries (avoiding double counting if they are also in filteredPayments or settledSummaries)
+  const settledSummaryIds = new Set(filteredSummaries.map((s) => s.id));
   filteredExpenses.forEach(e => {
+    if (!e || e.status === "rejected" || e.status === "reversed") return;
+    if (e.refId && settledSummaryIds.has(e.refId) && !e.isGeneralDiscount) return;
+    if (e.settlementManaged && e.source === "DSR" && !e.isGeneralDiscount) return;
     // If this expense is already in payments, do not double-count
     const isAlreadyCounted = filteredPayments.some(p => p.id === e.id || (p.createdAt && e.createdAt && p.createdAt === e.createdAt));
     if (!isAlreadyCounted) {

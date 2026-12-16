@@ -42,8 +42,10 @@ import {
 } from "recharts";
 import { generateCustomerLedger, isPostedLedgerEntry } from "../lib/ledgerEngine";
 import {
+  classifyAccountRole,
   deduplicateAccounts,
   resolveCashAccountId,
+  resolveOrCreateUserCashAccount,
   validateCollectionInput,
 } from "../lib/collectionEngine";
 import type { CollectionCustodyStage } from "../types";
@@ -83,7 +85,7 @@ export default function CustomerCollectionModule({
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split("T")[0]);
   const [selectedAccountId, setSelectedAccountId] = useState(() => resolveCashAccountId(undefined, accounts));
   const [paymentMethod, setPaymentMethod] = useState("Cash"); // "Cash", "bKash", "Bank"
-  const [custodyStage, setCustodyStage] = useState<CollectionCustodyStage>("MANAGER");
+  const [custodyStage, setCustodyStage] = useState<CollectionCustodyStage>(role === "admin" ? "ADMIN" : role === "manager" ? "MANAGER" : "COLLECTOR");
   const [collectorId, setCollectorId] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -100,9 +102,33 @@ export default function CustomerCollectionModule({
   const [quickPayAmount, setQuickPayAmount] = useState<string>("");
   const [quickPayMethod, setQuickPayMethod] = useState<string>("Cash");
   const [quickPayAccountId, setQuickPayAccountId] = useState<string>(() => resolveCashAccountId(undefined, accounts));
-  const [quickPayCustodyStage, setQuickPayCustodyStage] = useState<CollectionCustodyStage>("MANAGER");
+  const [quickPayCustodyStage, setQuickPayCustodyStage] = useState<CollectionCustodyStage>(role === "admin" ? "ADMIN" : role === "manager" ? "MANAGER" : "COLLECTOR");
   const [quickPayCollectorId, setQuickPayCollectorId] = useState<string>("");
   const [quickPaySupplierId, setQuickPaySupplierId] = useState<string>("auto");
+
+  // Auto-ensure logged-in user has their own single Cash account and default selection to it
+  const ensuredUserAccRef = React.useRef<string>("");
+  useEffect(() => {
+    if (!user || role === "view-only") return;
+    const key = `${user?.uid || ""}_${user?.email || ""}_${role}`;
+    if (ensuredUserAccRef.current === key) return;
+    ensuredUserAccRef.current = key;
+    resolveOrCreateUserCashAccount({
+      userEmail: user?.email,
+      userId: user?.uid,
+      userName: user?.displayName,
+      role,
+      accounts,
+    })
+      .then((res) => {
+        setSelectedAccountId(res.accountId);
+        setQuickPayAccountId(res.accountId);
+        const stage: CollectionCustodyStage = res.role === "ADMIN" ? "ADMIN" : res.role === "COLLECTOR" ? "COLLECTOR" : "MANAGER";
+        setCustodyStage(stage);
+        setQuickPayCustodyStage(stage);
+      })
+      .catch((err) => console.error("User cash account resolve error:", err));
+  }, [user?.uid, user?.email, role, accounts]);
 
   // Auto-notification settings state
   const [autoSendNotification, setAutoSendNotification] = useState<boolean>(true);
@@ -391,20 +417,30 @@ export default function CustomerCollectionModule({
       return;
     }
 
-    const resolvedAccId = resolveCashAccountId(selectedAccountId, uniqueAccounts);
+    let resolvedAccId = resolveCashAccountId(selectedAccountId, uniqueAccounts);
+    if (paymentMethod === "Cash") {
+      const userAcc = await resolveOrCreateUserCashAccount({
+        userEmail: user?.email,
+        userId: user?.uid,
+        userName: user?.displayName,
+        role,
+        accounts,
+      });
+      resolvedAccId = selectedAccountId && uniqueAccounts.some((a) => a.id === selectedAccountId) ? selectedAccountId : userAcc.accountId;
+    }
+
     const validation = validateCollectionInput({
       customerId: selectedCustomerId,
       amount: totalAllocationSum,
       custodyStage,
-      collectorId: custodyStage === "COLLECTOR" ? collectorId : undefined,
-      accountId: custodyStage !== "COLLECTOR" ? resolvedAccId : undefined,
+      collectorId: custodyStage === "COLLECTOR" ? (collectorId || user?.uid || user?.email || resolvedAccId) : undefined,
+      accountId: resolvedAccId,
     });
     if (!validation.valid) {
       toast.error(validation.errors[0]);
       return;
     }
 
-    const isAdmin = role === "admin";
     const collectorObj = custodyStage === "COLLECTOR" ? staff.find((s) => s.id === collectorId) : null;
     const actorEmail = user?.email || role || "system";
 
@@ -414,7 +450,7 @@ export default function CustomerCollectionModule({
     const voucherNo = `REC-${Date.now().toString().slice(-6)}`;
 
     try {
-      // Create payments sequentially
+      // Create payments sequentially — directly deposited into the actor's single Cash/chosen account
       for (const [suppId, amtStr] of Object.entries(paymentAmounts)) {
         const amt = Number(amtStr);
         if (isNaN(amt) || amt <= 0) continue;
@@ -431,12 +467,12 @@ export default function CustomerCollectionModule({
           method: paymentMethod,
           accountId: resolvedAccId,
           custodyStage,
-          collectorId: custodyStage === "COLLECTOR" ? collectorId : undefined,
-          collectorName: collectorObj?.name,
+          collectorId: custodyStage === "COLLECTOR" ? (collectorId || user?.uid || undefined) : undefined,
+          collectorName: collectorObj?.name || (custodyStage === "COLLECTOR" ? (user?.displayName || actorEmail) : undefined),
           createdBy: actorEmail,
-          approved: isAdmin,
-          status: isAdmin ? "approved" : "pending_approval",
-          approvalStatus: isAdmin ? "Posted" : "Submitted",
+          approved: true,
+          status: "approved",
+          approvalStatus: "Posted",
           description: `কাস্টমার বকেয়া কালেকশন (${supplierName})`
         });
 
@@ -454,7 +490,7 @@ export default function CustomerCollectionModule({
         customerName: selectedCustomer.name,
         customerPhone: getCustomerPhone(selectedCustomer),
         customerBeat: getCustomerBeat(selectedCustomer),
-        accountName: custodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || "DSR"})` : (accountObj ? accountObj.name : "Cash Account"),
+        accountName: accountObj ? accountObj.name : (custodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || user?.email || "DSR"})` : "Cash Account"),
         paymentMethod,
         custodyStage,
         totalAmount: totalAllocationSum,
@@ -466,11 +502,7 @@ export default function CustomerCollectionModule({
       // Prepare voucher print data
       setLastVoucherData(voucherDataObj);
 
-      toast.success(
-        isAdmin
-          ? `৳ ${totalAllocationSum.toLocaleString()} কালেকশন লেজারে পোস্ট ও রসিদ তৈরি হয়েছে!`
-          : `৳ ${totalAllocationSum.toLocaleString()} কালেকশন সাবমিট হয়েছে! অ্যাডমিন অনুমোদনের পর লেজারে যুক্ত হবে।`
-      );
+      toast.success(`৳ ${totalAllocationSum.toLocaleString()} কালেকশন আপনার অ্যাকাউন্ট ও লেজারে পোস্ট হয়েছে!`);
       
       // Auto notification trigger if enabled
       if (autoSendNotification) {
@@ -534,20 +566,30 @@ export default function CustomerCollectionModule({
       return;
     }
 
-    const resolvedAccId = resolveCashAccountId(quickPayAccountId, uniqueAccounts);
+    let resolvedAccId = resolveCashAccountId(quickPayAccountId, uniqueAccounts);
+    if (quickPayMethod === "Cash") {
+      const userAcc = await resolveOrCreateUserCashAccount({
+        userEmail: user?.email,
+        userId: user?.uid,
+        userName: user?.displayName,
+        role,
+        accounts,
+      });
+      resolvedAccId = quickPayAccountId && uniqueAccounts.some((a) => a.id === quickPayAccountId) ? quickPayAccountId : userAcc.accountId;
+    }
+
     const validation = validateCollectionInput({
       customerId: qCust.id,
       amount: amountNum,
       custodyStage: quickPayCustodyStage,
-      collectorId: quickPayCustodyStage === "COLLECTOR" ? quickPayCollectorId : undefined,
-      accountId: quickPayCustodyStage !== "COLLECTOR" ? resolvedAccId : undefined,
+      collectorId: quickPayCustodyStage === "COLLECTOR" ? (quickPayCollectorId || user?.uid || user?.email || resolvedAccId) : undefined,
+      accountId: resolvedAccId,
     });
     if (!validation.valid) {
       toast.error(validation.errors[0]);
       return;
     }
 
-    const isAdmin = role === "admin";
     const collectorObj = quickPayCustodyStage === "COLLECTOR" ? staff.find((s) => s.id === quickPayCollectorId) : null;
     const actorEmail = user?.email || role || "system";
 
@@ -564,12 +606,12 @@ export default function CustomerCollectionModule({
         method: quickPayMethod,
         accountId: resolvedAccId,
         custodyStage: quickPayCustodyStage,
-        collectorId: quickPayCustodyStage === "COLLECTOR" ? quickPayCollectorId : undefined,
-        collectorName: collectorObj?.name,
+        collectorId: quickPayCustodyStage === "COLLECTOR" ? (quickPayCollectorId || user?.uid || undefined) : undefined,
+        collectorName: collectorObj?.name || (quickPayCustodyStage === "COLLECTOR" ? (user?.displayName || actorEmail) : undefined),
         createdBy: actorEmail,
-        approved: isAdmin,
-        status: isAdmin ? "approved" : "pending_approval",
-        approvalStatus: isAdmin ? "Posted" : "Submitted",
+        approved: true,
+        status: "approved",
+        approvalStatus: "Posted",
       };
 
       if (quickPaySupplierId === "auto") {
@@ -635,7 +677,7 @@ export default function CustomerCollectionModule({
         customerName: qCust.name,
         customerPhone: getCustomerPhone(qCust),
         customerBeat: getCustomerBeat(qCust),
-        accountName: quickPayCustodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || "DSR"})` : (accountObj ? accountObj.name : "Cash Account"),
+        accountName: accountObj ? accountObj.name : (quickPayCustodyStage === "COLLECTOR" ? `কালেক্টর (${collectorObj?.name || user?.email || "DSR"})` : "Cash Account"),
         paymentMethod: quickPayMethod,
         custodyStage: quickPayCustodyStage,
         totalAmount: amountNum,
@@ -646,11 +688,7 @@ export default function CustomerCollectionModule({
 
       setLastVoucherData(quickVoucherObj);
 
-      toast.success(
-        isAdmin
-          ? `⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন সফল হয়েছে!`
-          : `⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন সাবমিট হয়েছে (অ্যাডমিন অনুমোদনের অপেক্ষায়)।`
-      );
+      toast.success(`⚡ ৳ ${amountNum.toLocaleString()} কুইক কালেকশন আপনার অ্যাকাউন্টে জমা ও লেজারে পোস্ট হয়েছে!`);
 
       // Auto notification trigger if enabled
       if (autoSendNotification) {

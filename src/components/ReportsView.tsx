@@ -1,6 +1,9 @@
 import React from "react";
 import ReportsPage from "../pages/Reports";
 import PaymentHistoryView from "./PaymentHistoryView";
+import ProfitLossView from "./ProfitLossView";
+import DailyCashBookView from "./DailyCashBookView";
+import { mergeCanonicalAndLegacyLedger } from "../lib/ledgerEngine";
 
 interface ReportsViewProps {
   summaries?: any[];
@@ -32,6 +35,7 @@ interface ReportsViewProps {
 export default function ReportsView({
   summaries = [],
   sales = [],
+  purchases = [],
   customers = [],
   transactions = [],
   ledgerEntries = [],
@@ -45,12 +49,50 @@ export default function ReportsView({
   staff = [],
   routes = [],
   accounts = [],
+  transfers = [],
+  subDbShipments = [],
   addPayment,
   removePayment,
   role = "staff",
   user,
   initialTab = "sales",
 }: ReportsViewProps) {
+  const canonicalLedger = React.useMemo(
+    () => mergeCanonicalAndLegacyLedger(ledgerEntries, transactions),
+    [ledgerEntries, transactions]
+  );
+
+  if (initialTab === "pnl") {
+    return (
+      <ProfitLossView
+        sales={sales}
+        purchases={purchases}
+        payments={payments}
+        summaries={summaries}
+        products={products}
+        subDbShipments={subDbShipments}
+        expenses={expenses}
+      />
+    );
+  }
+
+  if (initialTab === "daily-cash-book") {
+    return (
+      <DailyCashBookView
+        accounts={accounts}
+        payments={payments}
+        transfers={transfers}
+        summaries={summaries}
+        customers={customers}
+        suppliers={suppliers}
+        staff={staff}
+        ledgerEntries={canonicalLedger}
+        role={role}
+        user={user}
+      />
+    );
+  }
+
   if (initialTab === "payment-history") {
     return (
       <PaymentHistoryView
@@ -71,8 +113,6 @@ export default function ReportsView({
   if (initialTab === "customer" || initialTab === "customer-ledger") mappedTab = "customer";
   else if (initialTab === "damage") mappedTab = "damage";
   else if (initialTab === "expense") mappedTab = "expense";
-
-  const canonicalLedger = ledgerEntries.length > 0 ? ledgerEntries : transactions;
 
   return (
     <ReportsPage

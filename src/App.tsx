@@ -14,7 +14,17 @@ import { useLanguage } from "./context/LanguageContext";
 import { useCompany } from "./context/CompanyContext";
 import { performAppStorageCleanup, APP_VERSION } from "./lib/cleanup";
 import { calculateLedger, checkTransactionDrift } from "./utils/ledgerCalculator";
-import { recordStockMovement } from "./lib/inventoryEngine";
+import { applyInventoryMovements, InventoryMovementRequest } from "./lib/inventoryEngine";
+import { postLedgerEntries, NewLedgerEntryInput } from "./lib/ledgerEngine";
+import {
+  approvePaymentWithLedger,
+  approveTransferWithLedger,
+  cancelOrReverseTransfer,
+  classifyAccountRole,
+  resolveCashAccountId,
+  resolveOrCreateUserCashAccount,
+  upsertCollectionDoc,
+} from "./lib/collectionEngine";
 
 
 import Sidebar from "./components/Sidebar";
@@ -396,6 +406,8 @@ export default function App() {
   const transactions = useCollection<any>("transactions");
   const expenses = useCollection<any>("expenses");
   const supplierClaims = useCollection<any>("supplierClaims");
+  const ledgerEntries = useCollection<any>("ledger_entries");
+  const stockMovements = useCollection<any>("stockMovements");
 
   // Dynamically calculate non-drifted customer/supplier balances on the fly
   const enrichedCustomers = useMemo(() => {
@@ -475,6 +487,24 @@ export default function App() {
         accountId: payRecord.accountId,
         createdAt: new Date().toISOString()
       });
+
+      if (payRecord.approved === true || payRecord.status === "approved") {
+        try {
+          await approvePaymentWithLedger({
+            payment: { ...payRecord, id: payId },
+            customers: customers.data || [],
+            suppliers: suppliers.data || [],
+            staff: staff.data || [],
+            accounts: accounts.data || [],
+            actorEmail: user?.email || "system",
+            updatePayment: payments.update,
+            allowAlreadyApproved: true,
+            skipUpdatePayment: true,
+          });
+        } catch (err) {
+          console.error("Failed to post approved payment to canonical ledger:", err);
+        }
+      }
     }
     return payId;
   };
@@ -524,7 +554,7 @@ export default function App() {
           partyType: "customer",
           type: "sale",
           amount: saleTotal,
-          supplierId: "all",
+          supplierId: saleRecord.supplierId || "all",
           date: saleRecord.date ? saleRecord.date.split("T")[0] : new Date().toISOString().split("T")[0],
           description: `পণ্য বিক্রয় (POS/রুট)`,
           refId: saleId,
@@ -630,9 +660,22 @@ export default function App() {
 
   const syncingSettlementsRef = useRef<Set<string>>(new Set());
 
-  // Self-healing: Automatically ensure all settled settlements hit sales, cash & expense ledgers
+  // Self-healing: Automatically ensure all settled settlements hit sales, cash, claims & expense ledgers
   useEffect(() => {
-    if (loading || summaries.loading || sales.loading || payments.loading) return;
+    if (
+      loading ||
+      summaries.loading ||
+      sales.loading ||
+      payments.loading ||
+      products.loading ||
+      customers.loading ||
+      suppliers.loading ||
+      accounts.loading ||
+      ledgerEntries.loading ||
+      stockMovements.loading
+    ) {
+      return;
+    }
     const unSyncedSettled = (summaries.data || []).filter(
       (s: any) => (s.status === "settled" || s.approved === true) &&
                   !(sales.data || []).some((sale: any) => sale.refId === s.id) &&
@@ -640,13 +683,25 @@ export default function App() {
     );
     if (unSyncedSettled.length > 0) {
       unSyncedSettled.forEach((summ: any) => {
-        syncingSettlementsRef.current.add(summ.id);
         onApproveSettlement(summ.id, true).catch(err => {
           console.error("Settlement auto-sync error:", err);
         });
       });
     }
-  }, [loading, summaries.loading, sales.loading, payments.loading, summaries.data, sales.data]);
+  }, [
+    loading,
+    summaries.loading,
+    sales.loading,
+    payments.loading,
+    products.loading,
+    customers.loading,
+    suppliers.loading,
+    accounts.loading,
+    ledgerEntries.loading,
+    stockMovements.loading,
+    summaries.data,
+    sales.data,
+  ]);
 
   const logAdminActivity = async (actionType: string, details: string) => {
     try {
@@ -767,350 +822,1100 @@ export default function App() {
     } catch (e) {}
   };
 
-  const onApproveSettlement = async (summaryId: string, forceSync = false) => {
-    const summ = summaries.data.find(s => s.id === summaryId);
-    if (!summ) return;
+  const onApproveSettlement = async (summaryId: string, forceSync = false, overrideData?: any) => {
+    const baseSumm = summaries.data.find(s => s.id === summaryId);
+    if (!baseSumm && !overrideData) return;
+    const summ = overrideData ? { ...(baseSumm || {}), ...overrideData, id: summaryId } : baseSumm;
 
-    // Check if already completely synced (unless forceSync is requested)
-    if (!forceSync && summ.approved && summ.status === "settled") {
-      const hasSales = (sales.data || []).some((s: any) => s.refId === summaryId);
-      if (hasSales) return;
+    // Skip if already completely synced (unless forceSync is requested)
+    if (!forceSync && summ.approved && summ.status === "settled" && summ.settlementOutputsSynced) {
+      return;
     }
 
     if (syncingSettlementsRef.current.has(summaryId) && !forceSync) return;
     syncingSettlementsRef.current.add(summaryId);
 
-    const settlementDate = summ.settlementDate || summ.date || new Date().toISOString().split('T')[0];
-    const routeObj = routes.data.find((r: any) => r.id === summ.routeId);
-    const dsrObj = staff.data.find((st: any) => st.id === summ.dsrId);
+    const EXPENSE_HEAD_LABELS: Record<string, string> = {
+      carriage: "পরিবহন খরচ / ক্যারেজ (Carriage)",
+      labor: "লেবার / কুলি বিল (Labor Cost)",
+      nasta: "ডিএসআর নাস্তা বিল (DSR Snacks Bill)",
+      fuel: "গাড়ি জ্বালানি খরচ (Fuel Cost)",
+      mobile: "ডিএসআর মোবাইল বিল (Mobile Bill)",
+      misc: "বিবিধ উপযোগ খরচ (Miscellaneous)",
+      bazaar: "অফিস বাজার খরচ (Bazaar Bill)",
+      rent: "ভাড়া / স্থান ভাড়া (Rent)",
+      salary: "ডিএসআর বেতন / কমিশন (DSR Salary)",
+      repair: "গাড়ি মেরামত খরচ (Repair & Servicing)",
+      toll: "রোড টোল / ঘাট খেসারত (Toll & Ferry)",
+      ferry: "রোড টোল / ঘাট খেসারত (Toll & Ferry)",
+      driver_food: "ড্রাইভার খোরাকি (Driver Food)",
+      helper_food: "হেল্পার খোরাকি (Helper Food)",
+      police: "পুলিশ/অন্যান্য খরচ",
+      other: "বিবিধ উপযোগ খরচ (Miscellaneous)",
+    };
 
-    // Idempotency check: don't duplicate main sale if it already exists
-    const existingSales = (sales.data || []).filter((s: any) => s.refId === summaryId);
-    const hasMainSale = existingSales.some((s: any) => s.type === "dsr_settlement");
+    try {
+      const activeCompanyId = summ.companyId || companyId || localStorage.getItem("companyId") || "samira-traders";
+      const settlementDate = String(summ.settlementDate || summ.date || new Date().toISOString().split("T")[0]).split("T")[0];
+      const routeObj = routes.data.find((r: any) => r.id === summ.routeId);
+      const resolvedRouteName = routeObj?.name || summ.routeName || summ.route || "বিকেলের লোডশিট";
+      const dsrObj = staff.data.find((st: any) => st.id === summ.dsrId);
+      const resolvedDsrName = dsrObj?.name || summ.dsrName || summ.srName || "DSR";
+      const actorEmail = summ.settledByEmail || user?.email || "system";
+      const billShortCode = summaryId.slice(-4).toUpperCase();
+      const nowIso = new Date().toISOString();
 
-    // 1. Returns update to warehouse product stock
-    for (const item of summ.items || []) {
-      const p = products.data.find((prod: any) => prod.id === item.productId);
-      const returnQty = Number(item.returns || 0);
-      if (p && returnQty > 0) {
-        if (!summ.approved) {
-          await products.update(p.id, {
-            stock: (p.stock || 0) + returnQty
+      const existingLedgerIds = new Set(
+        (ledgerEntries.data || []).map((e: any) => e?.id).filter(Boolean)
+      );
+      const ledgerBatch: NewLedgerEntryInput[] = [];
+
+      const rawItems = Array.isArray(summ.items) ? summ.items : [];
+      const damageItems: any[] = Array.isArray(summ.damageItems) ? summ.damageItems : [];
+      const freeItems: any[] = Array.isArray(summ.freeItems) ? summ.freeItems : [];
+      const discountItems: any[] = Array.isArray(summ.discountItems) ? summ.discountItems : [];
+      const creditItems: any[] = Array.isArray(summ.credits) ? summ.credits : [];
+      const expenseItems: any[] = Array.isArray(summ.expenses) ? summ.expenses : [];
+
+      const dmgRemainingByProd: Record<string, number> = {};
+      damageItems.forEach((d: any) => {
+        const qty = Number(d.quantity || 0);
+        if (d.productId && qty > 0) {
+          dmgRemainingByProd[d.productId] = (dmgRemainingByProd[d.productId] || 0) + qty;
+        }
+      });
+
+      const freeRemainingByProd: Record<string, number> = {};
+      freeItems.forEach((f: any) => {
+        const qty = Number(f.quantity || 0);
+        if (f.productId && qty > 0) {
+          freeRemainingByProd[f.productId] = (freeRemainingByProd[f.productId] || 0) + qty;
+        }
+      });
+
+      // 1. Canonical Inventory Movements (Reserved -> Fresh, Reserved -> Damage, Free & Net Sold out of Reserved)
+      const invRequests: InventoryMovementRequest[] = [];
+
+      rawItems.forEach((item: any) => {
+        const pId = item.productId || item.id;
+        if (!pId) return;
+        const p = products.data.find((prod: any) => prod.id === pId);
+        const totalPieces = Number(item.totalPieces || item.loadedQty || item.qty || 0);
+        const returnQty = Number(
+          summ.draftReturnQtys?.[pId] !== undefined ? summ.draftReturnQtys[pId] : (item.returns || 0)
+        );
+        const costPrice = Number(p?.costPrice ?? p?.cost ?? 0);
+        const unitPrice = Number(item.price || p?.price || 0);
+
+        if (returnQty > 0) {
+          invRequests.push({
+            productId: pId,
+            movementType: "Fresh Return",
+            quantity: returnQty,
+            referenceType: "settlement",
+            referenceId: summaryId,
+            entryKey: `settle:${summaryId}:fresh:${pId}`,
+            transitionMode: "FROM_RESERVED",
+            allowLegacyPoolFallback: true,
+            unitCost: costPrice,
+            unitPrice,
+            date: settlementDate,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            reason: `রুট ফ্রেশ রিটার্ন - ${resolvedRouteName} (বিল #${billShortCode})`,
           });
         }
-        await recordStockMovement(p.id, 'RETURN', returnQty, summaryId);
+
+        const soldBeforeDmg = Math.max(0, totalPieces - returnQty);
+        const dmgConsumed = Math.min(soldBeforeDmg, dmgRemainingByProd[pId] || 0);
+        if (dmgConsumed > 0) dmgRemainingByProd[pId] -= dmgConsumed;
+        const afterDmg = Math.max(0, soldBeforeDmg - dmgConsumed);
+        const freeConsumed = Math.min(afterDmg, freeRemainingByProd[pId] || 0);
+        if (freeConsumed > 0) freeRemainingByProd[pId] -= freeConsumed;
+        const netSoldQty = Math.max(0, afterDmg - freeConsumed);
+
+        if (freeConsumed > 0) {
+          invRequests.push({
+            productId: pId,
+            movementType: "Assignment",
+            quantity: freeConsumed,
+            referenceType: "settlement",
+            referenceId: summaryId,
+            entryKey: `settle:${summaryId}:free_van:${pId}`,
+            transitionMode: "SETTLE_RESERVED",
+            allowLegacyPoolFallback: true,
+            unitCost: costPrice,
+            unitPrice,
+            date: settlementDate,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            reason: `ফ্রি ও উপহার বিতরণ (ভ্যান স্টক) - ${resolvedRouteName} (বিল #${billShortCode})`,
+          });
+        }
+
+        if (netSoldQty > 0) {
+          invRequests.push({
+            productId: pId,
+            movementType: "Assignment",
+            quantity: netSoldQty,
+            referenceType: "settlement",
+            referenceId: summaryId,
+            entryKey: `settle:${summaryId}:sold:${pId}`,
+            transitionMode: "SETTLE_RESERVED",
+            allowLegacyPoolFallback: true,
+            unitCost: costPrice,
+            unitPrice,
+            date: settlementDate,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            reason: `রুট বিক্রয় সেটেলমেন্ট - ${resolvedRouteName} (বিল #${billShortCode})`,
+          });
+        }
+      });
+
+      // Extra free items not listed on morning loadsheet
+      for (const [pId, remFree] of Object.entries(freeRemainingByProd)) {
+        if (remFree > 0) {
+          const p = products.data.find((prod: any) => prod.id === pId);
+          invRequests.push({
+            productId: pId,
+            movementType: "Assignment",
+            quantity: remFree,
+            referenceType: "settlement",
+            referenceId: summaryId,
+            entryKey: `settle:${summaryId}:free_extra:${pId}`,
+            transitionMode: "SETTLE_RESERVED",
+            allowLegacyPoolFallback: true,
+            unitCost: Number(p?.costPrice ?? p?.cost ?? 0),
+            unitPrice: Number(p?.price ?? 0),
+            date: settlementDate,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            reason: `অতিরিক্ত ফ্রি/গিফট আউটফ্লো - ${resolvedRouteName} (বিল #${billShortCode})`,
+          });
+        }
       }
-    }
 
-    // 2. Main Route Sales Invoice & Ledger Hit (if not already created)
-    const soldItems = (summ.items || []).filter((item: any) => {
-      const soldQty = item.soldQty !== undefined ? Number(item.soldQty) : (Number(item.totalPieces || 0) - Number(item.returns || 0));
-      return soldQty > 0;
-    });
+      // Damage Returns: Reserved -> Damage + Damage Inventory log
+      for (let idx = 0; idx < damageItems.length; idx++) {
+        const d = damageItems[idx];
+        const qty = Number(d.quantity || 0);
+        if (!d.productId || qty <= 0) continue;
+        const p = products.data.find((prod: any) => prod.id === d.productId);
+        const costRate = Number(p?.costPrice ?? p?.cost ?? d.price ?? p?.price ?? 0);
+        const dsrRate = Number(d.price ?? p?.price ?? 0);
 
-    const calculatedSalesVal = soldItems.reduce((acc: number, item: any) => {
-      const soldQty = item.soldQty !== undefined ? Number(item.soldQty) : (Number(item.totalPieces || 0) - Number(item.returns || 0));
-      return acc + (Number(item.saleValue) || (soldQty * Number(item.price || 0)));
-    }, 0);
+        invRequests.push({
+          productId: d.productId,
+          movementType: "Damage Return",
+          quantity: qty,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          entryKey: `settle:${summaryId}:dmg:${d.productId}:${idx}`,
+          transitionMode: "FROM_RESERVED",
+          allowLegacyPoolFallback: true,
+          unitCost: costRate,
+          unitPrice: dsrRate,
+          date: settlementDate,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          reason: d.reason || `রুট ড্যামেজ রিটার্ন - ${resolvedRouteName}`,
+        });
 
-    const totalSalesValue = Number(summ.salesValue) || calculatedSalesVal;
+        await upsertCollectionDoc(
+          "damageInventory",
+          `dmg_${summaryId}_${d.productId}_${idx}`,
+          {
+            productId: d.productId,
+            productName: d.productName || p?.name || "Product",
+            supplierId: p?.supplierId || d.supplierId || "unknown",
+            quantity: qty,
+            cost: costRate,
+            price: dsrRate,
+            reason: d.reason || "রুট সেটেলমেন্টে প্রাপ্ত ড্যামেজ",
+            notes: d.reason ? `ড্যামেজ কারণ: ${d.reason}` : "রুট সেটেলমেন্টে প্রাপ্ত ড্যামেজ",
+            date: settlementDate,
+            refId: summaryId,
+            settlementManaged: true,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+      }
 
-    if (!hasMainSale && totalSalesValue > 0) {
-      const saleRecord = {
-        date: settlementDate,
-        customerId: summ.routeId ? `route_${summ.routeId}` : "dsr_route_sales",
-        customerName: `রুট বিক্রয় (${routeObj?.name || summ.route || "বিকেলের লোডশিট"}) - SR: ${dsrObj?.name || summ.srName || "DSR"}`,
-        routeId: summ.routeId || "",
-        dsrId: summ.dsrId || "",
-        items: soldItems.map((item: any) => {
-          const p = products.data.find((prod: any) => prod.id === item.productId);
-          const soldCount = item.soldQty !== undefined ? Number(item.soldQty) : (Number(item.totalPieces || 0) - Number(item.returns || 0));
+      if (invRequests.length > 0) {
+        await applyInventoryMovements(invRequests);
+      }
+
+      // 2. Main Route Sales Invoice (deterministic idempotent upsert in `sales` collection)
+      const soldItemsForSale = rawItems
+        .map((item: any) => {
+          const pId = item.productId || item.id;
+          const p = products.data.find((prod: any) => prod.id === pId);
+          const totalPieces = Number(item.totalPieces || item.loadedQty || item.qty || 0);
+          const retQty = Number(
+            summ.draftReturnQtys?.[pId] !== undefined ? summ.draftReturnQtys[pId] : (item.returns || 0)
+          );
+          const soldCount = Math.max(0, totalPieces - retQty);
+          const unitPrice = Number(item.price || p?.price || 0);
           return {
-            productId: item.productId,
+            productId: pId,
             productName: item.productName || p?.name || "Product",
             totalPieces: soldCount,
             cartonSize: p?.piecesInCarton || 1,
-            price: Number(item.price || p?.price || 0),
-            total: Number(item.saleValue) || (soldCount * Number(item.price || p?.price || 0))
+            price: unitPrice,
+            total: Number(item.saleValue) || soldCount * unitPrice,
           };
-        }),
-        total: totalSalesValue,
-        paidAmount: Number(summ.totalPayments || 0),
-        dueAmount: Number(summ.totalCredits || 0),
-        discount: Number(summ.totalDiscountValue || 0),
-        status: "approved",
-        approved: true,
-        type: "dsr_settlement",
-        refId: summaryId,
-        createdAt: new Date().toISOString()
-      };
+        })
+        .filter((it: any) => it.totalPieces > 0);
 
-      await sales.add(saleRecord);
-    }
+      const calculatedSalesVal = soldItemsForSale.reduce(
+        (acc: number, it: any) => acc + Number(it.total || 0),
+        0
+      );
+      const totalSalesValue = Number(summ.salesValue) || calculatedSalesVal;
 
-    // 3. Customer Credits (Due cards / বাকিতে বিক্রি)
-    for (const credit of summ.credits || []) {
-      if (credit.customerId && Number(credit.amount) > 0) {
-        const cust = customers.data.find((c: any) => c.id === credit.customerId);
-        if (cust) {
-          const hasCustCreditSale = (sales.data || []).some((s: any) => s.refId === summaryId && s.customerId === cust.id && s.type === "customer_due_settlement");
-          if (!hasCustCreditSale) {
-            if (!summ.approved) {
-              await customers.update(cust.id, {
-                balance: (Number(cust.balance) || 0) + Number(credit.amount)
-              });
-            }
-            await sales.add({
+      if (totalSalesValue > 0) {
+        const hasMainSale = (sales.data || []).some(
+          (s: any) => s.refId === summaryId && s.type === "dsr_settlement"
+        );
+        if (!hasMainSale) {
+          await upsertCollectionDoc(
+            "sales",
+            `sale_settle_${summaryId}`,
+            {
               date: settlementDate,
-              customerId: cust.id,
-              customerName: cust.name,
-              items: [],
-              total: Number(credit.amount),
-              paidAmount: 0,
-              dueAmount: Number(credit.amount),
+              customerId: summ.routeId ? `route_${summ.routeId}` : "dsr_route_sales",
+              customerName: `রুট বিক্রয় (${resolvedRouteName}) - SR: ${resolvedDsrName}`,
+              routeId: summ.routeId || "",
+              routeName: resolvedRouteName,
+              dsrId: summ.dsrId || "",
+              dsrName: resolvedDsrName,
+              items: soldItemsForSale,
+              total: totalSalesValue,
+              paidAmount: Number(summ.totalPayments || summ.totalPaymentsValue || 0),
+              dueAmount: Number(summ.totalCredits || summ.totalCreditsValue || 0),
+              discount: Number(summ.totalDiscountValue || 0),
               status: "approved",
               approved: true,
-              type: "customer_due_settlement",
-              note: `কাস্টমার বকেয়া বিক্রয় - বিকেলের সেটেলমেন্ট (মেমো/রুট: ${routeObj?.name || "N/A"}, DSR: ${dsrObj?.name || "N/A"})`,
+              type: "dsr_settlement",
               refId: summaryId,
-              createdAt: new Date().toISOString()
-            });
-          }
+              createdAt: nowIso,
+            },
+            { companyId: activeCompanyId }
+          );
         }
       }
-    }
 
-    // 4. Free / Gift Product Outflow
-    const totalFreeVal = Number(summ.totalFreeValue) || (summ.freeItems || []).reduce((acc: number, f: any) => {
-      const p = products.data.find((x: any) => x.id === f.productId);
-      return acc + (Number(f.quantity || 0) * Number(p?.price || 0));
-    }, 0);
+      // 3. Customer Credits (বাকি বিক্রয় -> Supplier-wise Customer Ledger + Sales + Transactions)
+      for (let idx = 0; idx < creditItems.length; idx++) {
+        const credit = creditItems[idx];
+        const amt = Number(credit.amount || 0);
+        if (!credit.customerId || amt <= 0) continue;
 
-    for (const f of summ.freeItems || []) {
-      if (f.productId && Number(f.quantity) > 0) {
-        await recordStockMovement(f.productId, 'FREE', -Number(f.quantity), summaryId);
-      }
-    }
+        const cust = customers.data.find((c: any) => c.id === credit.customerId);
+        const custName = cust?.name || credit.customerName || "Customer";
+        const supObj = suppliers.data.find((s: any) => s.id === credit.supplierId);
+        const supId = credit.supplierId && credit.supplierId !== "all" ? credit.supplierId : "all";
+        const supName = credit.supplierName || supObj?.company || supObj?.name || "সাধারণ / কোম্পানি";
 
-    if (totalFreeVal > 0) {
-      const hasFreeExp = (expenses.data || []).some((e: any) => e.refId === summaryId && e.category === "ফ্রি ও উপহার সামগ্রী বিতরণ");
-      if (!hasFreeExp) {
-        await expenses.add({
-          date: settlementDate,
-          amount: totalFreeVal,
-          source: "DSR",
-          category: "ফ্রি ও উপহার সামগ্রী বিতরণ",
-          description: `ফ্রি ও উপহার প্রোডাক্ট বিতরণ খরচ - রুট: ${routeObj?.name || "N/A"} (${dsrObj?.name || "DSR"})`,
-          refId: summaryId,
-          status: "approved",
-          approved: true,
-          createdAt: new Date().toISOString()
-        });
-      }
-    }
-
-    // 5. Special Cash Discounts
-    const totalDiscVal = Number(summ.totalDiscountValue) || (summ.discountItems || []).reduce((acc: number, d: any) => acc + Number(d.amount || 0), 0);
-    if (totalDiscVal > 0) {
-      const hasDiscExp = (expenses.data || []).some((e: any) => e.refId === summaryId && e.category === "স্পেশাল ক্যাশ ডিসকাউন্ট");
-      if (!hasDiscExp) {
-        await expenses.add({
-          date: settlementDate,
-          amount: totalDiscVal,
-          source: "DSR",
-          category: "স্পেশাল ক্যাশ ডিসকাউন্ট",
-          description: `স্পেশাল ক্যাশ ছাড়/ডিসকাউন্ট - রুট: ${routeObj?.name || "N/A"} (${dsrObj?.name || "DSR"})`,
-          refId: summaryId,
-          status: "approved",
-          approved: true,
-          createdAt: new Date().toISOString()
-        });
-      }
-    }
-
-    // 6. Damage Returns
-    const totalDamVal = Number(summ.totalDamageValue) || (summ.damageItems || []).reduce((acc: number, d: any) => acc + (Number(d.quantity || 0) * Number(d.price || 0)), 0);
-    for (const d of summ.damageItems || []) {
-      if (d.productId && Number(d.quantity) > 0) {
-        const p = products.data.find((prod: any) => prod.id === d.productId);
-        await damageInventory.add({
-          productId: d.productId,
-          supplierId: p?.supplierId || "unknown",
-          quantity: Number(d.quantity),
-          price: Number(d.price || p?.price || 0),
-          reason: d.reason || "রুট সেটেলমেন্টে প্রাপ্ত ড্যামেজ",
-          notes: d.reason ? `ড্যামেজ কারণ: ${d.reason}` : "রুট সেটেলমেন্টে প্রাপ্ত ড্যামেজ",
-          date: settlementDate,
-          createdAt: new Date().toISOString()
-        });
-        await recordStockMovement(d.productId, 'DAMAGE', -Number(d.quantity), summaryId);
-      }
-    }
-
-    if (totalDamVal > 0) {
-      const hasDamExp = (expenses.data || []).some((e: any) => e.refId === summaryId && e.category === "নষ্ট ও ড্যামেজ পণ্য ফেরত");
-      if (!hasDamExp) {
-        await expenses.add({
-          date: settlementDate,
-          amount: totalDamVal,
-          source: "DSR",
-          category: "নষ্ট ও ড্যামেজ পণ্য ফেরত",
-          description: `নষ্ট ও ড্যামেজ পণ্য ক্ষতি - রুট: ${routeObj?.name || "N/A"} (${dsrObj?.name || "DSR"})`,
-          refId: summaryId,
-          status: "approved",
-          approved: true,
-          createdAt: new Date().toISOString()
-        });
-      }
-    }
-
-    // 7. Route Expenses
-    for (const e of summ.expenses || []) {
-      if (Number(e.amount) > 0) {
-        const hasRouteExp = (expenses.data || []).some((ex: any) => ex.refId === summaryId && ex.category === (e.type || "বিকেলের রুট খরচ") && Number(ex.amount) === Number(e.amount));
-        if (!hasRouteExp) {
-          await expenses.add({
+        await upsertCollectionDoc(
+          "sales",
+          `cust_settle_${summaryId}_${idx}`,
+          {
             date: settlementDate,
-            amount: Number(e.amount),
+            customerId: credit.customerId,
+            customerName: custName,
+            supplierId: supId,
+            supplierName: supName,
+            items: [],
+            total: amt,
+            paidAmount: 0,
+            dueAmount: amt,
+            status: "approved",
+            approved: true,
+            type: "customer_due_settlement",
+            note: `কাস্টমার বকেয়া বিক্রয় (${supName}) - রুট: ${resolvedRouteName}, DSR: ${resolvedDsrName}`,
+            refId: summaryId,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_CUST_${idx}`,
+          {
+            partyId: credit.customerId,
+            partyType: "CUSTOMER",
+            type: "DUE",
+            amount: amt,
+            supplierId: supId,
+            supplierName: supName,
+            date: settlementDate,
+            ref: summaryId,
+            refId: summaryId,
+            description: `রুট বাকি বিক্রয় (${supName}) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_cust_${idx}`,
+          entryKey: `settle:${summaryId}:cust:${idx}`,
+          companyId: activeCompanyId,
+          ledgerType: "CUSTOMER",
+          partyId: credit.customerId,
+          partyName: custName,
+          entryType: "SALE",
+          debit: amt,
+          credit: 0,
+          supplierId: supId,
+          supplierName: supName,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `কাস্টমার বকেয়া বিক্রয় (${supName}) - ${resolvedRouteName}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      // 4. Damage Claims (Purchase / Cost Price -> SupplierClaims + ClaimLedger + Transactions)
+      const dmgClaimBySup: Record<string, { totalAmount: number; lines: any[] }> = {};
+      damageItems.forEach((d: any) => {
+        const qty = Number(d.quantity || 0);
+        if (!d.productId || qty <= 0) return;
+        const p = products.data.find((prod: any) => prod.id === d.productId);
+        const supId = d.supplierId || p?.supplierId || "general";
+        const costRate = Number(p?.costPrice ?? p?.cost ?? d.price ?? p?.price ?? 0);
+        const lineTotal = Math.round(qty * costRate * 100) / 100;
+        if (lineTotal <= 0) return;
+        if (!dmgClaimBySup[supId]) dmgClaimBySup[supId] = { totalAmount: 0, lines: [] };
+        dmgClaimBySup[supId].totalAmount = Math.round((dmgClaimBySup[supId].totalAmount + lineTotal) * 100) / 100;
+        dmgClaimBySup[supId].lines.push({
+          productId: d.productId,
+          productName: d.productName || p?.name || "Product",
+          quantity: qty,
+          unitPrice: costRate,
+          total: lineTotal,
+          dsrRate: Number(d.price ?? p?.price ?? 0),
+          reason: d.reason || "",
+        });
+      });
+
+      for (const [supId, group] of Object.entries(dmgClaimBySup)) {
+        const supObj = suppliers.data.find((s: any) => s.id === supId);
+        const supName = supObj?.company || supObj?.name || "সাধারণ সাপ্লায়ার";
+        const scId = `sc_${summaryId}_dmg_${supId}`;
+
+        await upsertCollectionDoc(
+          "supplierClaims",
+          scId,
+          {
+            supplierId: supId,
+            supplierName: supName,
+            claimType: "Damage Claim",
+            type: "Damage Claim",
+            date: settlementDate,
+            totalAmount: group.totalAmount,
+            amount: group.totalAmount,
+            recoveredAmount: 0,
+            remainingAmount: group.totalAmount,
+            productsList: group.lines,
+            notes: `রুট ড্যামেজ রিটার্ন ক্লেইম (ক্রয় মূল্যে) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            status: "approved",
+            approvalStatus: "Posted",
+            ledgerAccrualPosted: true,
+            settlementManaged: true,
+            refId: summaryId,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_DMG_${supId}`,
+          {
+            partyId: supId,
+            partyType: "SUPPLIER",
+            type: "DAMAGE_CLAIM",
+            amount: group.totalAmount,
+            supplierId: supId,
+            supplierName: supName,
+            date: settlementDate,
+            ref: summaryId,
+            refId: summaryId,
+            description: `সাপ্লায়ার ড্যামেজ ক্লেইম (ক্রয় মূল্যে) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_dmg_claim_${supId}`,
+          entryKey: `settle:${summaryId}:dmg_claim:${supId}`,
+          companyId: activeCompanyId,
+          ledgerType: "CLAIM",
+          partyId: supId,
+          partyName: supName,
+          entryType: "CLAIM_ACCRUAL",
+          debit: group.totalAmount,
+          credit: 0,
+          supplierId: supId,
+          supplierName: supName,
+          claimType: "Damage Claim",
+          claimId: scId,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `সাপ্লায়ার ড্যামেজ ক্লেইম (${supName}) - বিল #${billShortCode}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      // 5. Free Claims (Purchase / Cost Price -> SupplierClaims + ClaimLedger + Transactions)
+      const freeClaimBySup: Record<string, { totalAmount: number; lines: any[] }> = {};
+      freeItems.forEach((f: any) => {
+        const qty = Number(f.quantity || 0);
+        if (!f.productId || qty <= 0) return;
+        const p = products.data.find((prod: any) => prod.id === f.productId);
+        const supId = f.supplierId || p?.supplierId || "general";
+        const costRate = Number(p?.costPrice ?? p?.cost ?? f.unitPrice ?? f.price ?? p?.price ?? 0);
+        const lineTotal = Math.round(qty * costRate * 100) / 100;
+        if (lineTotal <= 0) return;
+        if (!freeClaimBySup[supId]) freeClaimBySup[supId] = { totalAmount: 0, lines: [] };
+        freeClaimBySup[supId].totalAmount = Math.round((freeClaimBySup[supId].totalAmount + lineTotal) * 100) / 100;
+        freeClaimBySup[supId].lines.push({
+          productId: f.productId,
+          productName: f.productName || p?.name || "Product",
+          quantity: qty,
+          unitPrice: costRate,
+          total: lineTotal,
+          dsrRate: Number(f.unitPrice ?? p?.price ?? 0),
+        });
+      });
+
+      for (const [supId, group] of Object.entries(freeClaimBySup)) {
+        const supObj = suppliers.data.find((s: any) => s.id === supId);
+        const supName = supObj?.company || supObj?.name || "সাধারণ সাপ্লায়ার";
+        const scId = `sc_${summaryId}_free_${supId}`;
+
+        await upsertCollectionDoc(
+          "supplierClaims",
+          scId,
+          {
+            supplierId: supId,
+            supplierName: supName,
+            claimType: "Free Claim",
+            type: "Free Claim",
+            date: settlementDate,
+            totalAmount: group.totalAmount,
+            amount: group.totalAmount,
+            recoveredAmount: 0,
+            remainingAmount: group.totalAmount,
+            productsList: group.lines,
+            notes: `রুট ফ্রি প্রোডাক্ট ক্লেইম (ক্রয় মূল্যে) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            status: "approved",
+            approvalStatus: "Posted",
+            ledgerAccrualPosted: true,
+            settlementManaged: true,
+            refId: summaryId,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_FREE_${supId}`,
+          {
+            partyId: supId,
+            partyType: "SUPPLIER",
+            type: "FREE_CLAIM",
+            amount: group.totalAmount,
+            supplierId: supId,
+            supplierName: supName,
+            date: settlementDate,
+            ref: summaryId,
+            refId: summaryId,
+            description: `সাপ্লায়ার ফ্রি প্রোডাক্ট ক্লেইম (ক্রয় মূল্যে) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_free_claim_${supId}`,
+          entryKey: `settle:${summaryId}:free_claim:${supId}`,
+          companyId: activeCompanyId,
+          ledgerType: "CLAIM",
+          partyId: supId,
+          partyName: supName,
+          entryType: "CLAIM_ACCRUAL",
+          debit: group.totalAmount,
+          credit: 0,
+          supplierId: supId,
+          supplierName: supName,
+          claimType: "Free Claim",
+          claimId: scId,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `সাপ্লায়ার ফ্রি প্রোডাক্ট ক্লেইম (${supName}) - বিল #${billShortCode}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      // 6. Discounts Split: Product-Specific -> Supplier Discount Claim; General Discount -> Distributor Expense & P&L
+      const promoClaimBySup: Record<string, { totalAmount: number; lines: any[] }> = {};
+      const generalDiscounts: any[] = [];
+
+      discountItems.forEach((d: any) => {
+        const amt = Number(d.amount || 0);
+        if (amt <= 0) return;
+        if (d.productId) {
+          const p = products.data.find((prod: any) => prod.id === d.productId);
+          const supId = d.supplierId || p?.supplierId || "general";
+          if (!promoClaimBySup[supId]) promoClaimBySup[supId] = { totalAmount: 0, lines: [] };
+          promoClaimBySup[supId].totalAmount = Math.round((promoClaimBySup[supId].totalAmount + amt) * 100) / 100;
+          promoClaimBySup[supId].lines.push({
+            productId: d.productId,
+            productName: d.productName || p?.name || "Product",
+            quantity: 1,
+            unitPrice: amt,
+            total: amt,
+            reason: d.reason || "",
+          });
+        } else {
+          generalDiscounts.push(d);
+        }
+      });
+
+      for (const [supId, group] of Object.entries(promoClaimBySup)) {
+        const supObj = suppliers.data.find((s: any) => s.id === supId);
+        const supName = supObj?.company || supObj?.name || "সাধারণ সাপ্লায়ার";
+        const scId = `sc_${summaryId}_promo_${supId}`;
+
+        await upsertCollectionDoc(
+          "supplierClaims",
+          scId,
+          {
+            supplierId: supId,
+            supplierName: supName,
+            claimType: "Discount Claim",
+            type: "Discount Claim",
+            date: settlementDate,
+            totalAmount: group.totalAmount,
+            amount: group.totalAmount,
+            recoveredAmount: 0,
+            remainingAmount: group.totalAmount,
+            productsList: group.lines,
+            notes: `পণ্যভিত্তিক ডিসকাউন্ট ক্লেইম - ${resolvedRouteName} (বিল #${billShortCode})`,
+            status: "approved",
+            approvalStatus: "Posted",
+            ledgerAccrualPosted: true,
+            settlementManaged: true,
+            refId: summaryId,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_PROMO_${supId}`,
+          {
+            partyId: supId,
+            partyType: "SUPPLIER",
+            type: "PROMO_CLAIM",
+            amount: group.totalAmount,
+            supplierId: supId,
+            supplierName: supName,
+            date: settlementDate,
+            ref: summaryId,
+            refId: summaryId,
+            description: `পণ্যভিত্তিক ডিসকাউন্ট ক্লেইম (${supName}) - ${resolvedRouteName} (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_promo_claim_${supId}`,
+          entryKey: `settle:${summaryId}:promo_claim:${supId}`,
+          companyId: activeCompanyId,
+          ledgerType: "CLAIM",
+          partyId: supId,
+          partyName: supName,
+          entryType: "CLAIM_ACCRUAL",
+          debit: group.totalAmount,
+          credit: 0,
+          supplierId: supId,
+          supplierName: supName,
+          claimType: "Discount Claim",
+          claimId: scId,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `পণ্যভিত্তিক ডিসকাউন্ট ক্লেইম (${supName}) - বিল #${billShortCode}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      if (generalDiscounts.length > 0) {
+        for (let idx = 0; idx < generalDiscounts.length; idx++) {
+          const d = generalDiscounts[idx];
+          const amt = Number(d.amount || 0);
+          await upsertCollectionDoc(
+            "expenses",
+            `exp_settle_gdisc_${summaryId}_${idx}`,
+            {
+              date: settlementDate,
+              amount: amt,
+              source: "DSR",
+              category: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+              isGeneralDiscount: true,
+              settlementManaged: true,
+              description: d.reason
+                ? `সাধারণ ছাড়: ${d.reason} - ${resolvedRouteName} (বিল #${billShortCode})`
+                : `সাধারণ ছাড় (ডিস্ট্রিবিউটর খরচ) - ${resolvedRouteName} (বিল #${billShortCode})`,
+              refId: summaryId,
+              status: "approved",
+              approved: true,
+              createdBy: actorEmail,
+              createdAt: nowIso,
+            },
+            { companyId: activeCompanyId }
+          );
+
+          ledgerBatch.push({
+            id: `le_settle_${summaryId}_gdisc_${idx}`,
+            entryKey: `settle:${summaryId}:gdisc:${idx}`,
+            companyId: activeCompanyId,
+            ledgerType: "EXPENSE",
+            partyId: "general_discount",
+            partyName: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+            entryType: "EXPENSE",
+            debit: amt,
+            credit: 0,
+            expenseCategory: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+            expenseSource: "DSR",
+            referenceType: "settlement",
+            referenceId: summaryId,
+            approvalStatus: "Posted",
+            date: settlementDate,
+            description: d.reason
+              ? `সাধারণ ছাড়: ${d.reason} (${resolvedRouteName})`
+              : `সাধারণ ছাড় (ডিস্ট্রিবিউটর খরচ) - ${resolvedRouteName}`,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
+          });
+        }
+      } else if (discountItems.length === 0 && Number(summ.totalDiscountValue || 0) > 0) {
+        const legacyDiscAmt = Number(summ.totalDiscountValue || 0);
+        await upsertCollectionDoc(
+          "expenses",
+          `exp_settle_gdisc_${summaryId}_legacy`,
+          {
+            date: settlementDate,
+            amount: legacyDiscAmt,
             source: "DSR",
-            category: e.type || "বিকেলের রুট খরচ",
-            description: `DSR রুট খরচ (${e.type || "বিবিধ"}) - SR: ${dsrObj?.name || "DSR"} (বিল #${summaryId.slice(-4).toUpperCase()})`,
+            category: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+            isGeneralDiscount: true,
+            settlementManaged: true,
+            description: `সাধারণ ছাড় (ডিস্ট্রিবিউটর খরচ) - ${resolvedRouteName} (বিল #${billShortCode})`,
             refId: summaryId,
             status: "approved",
             approved: true,
-            createdAt: new Date().toISOString()
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_gdisc_legacy`,
+          entryKey: `settle:${summaryId}:gdisc:legacy`,
+          companyId: activeCompanyId,
+          ledgerType: "EXPENSE",
+          partyId: "general_discount",
+          partyName: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+          entryType: "EXPENSE",
+          debit: legacyDiscAmt,
+          credit: 0,
+          expenseCategory: "স্পেশাল ডিসকাউন্ট (ডিস্ট্রিবিউটর খরচ)",
+          expenseSource: "DSR",
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `সাধারণ ছাড় (ডিস্ট্রিবিউটর খরচ) - ${resolvedRouteName}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      // 7. Route Expenses -> Expenses Ledger + EXPENSE ledger entries
+      for (let idx = 0; idx < expenseItems.length; idx++) {
+        const e = expenseItems[idx];
+        const amt = Number(e.amount || 0);
+        if (amt <= 0) continue;
+        const headKey = String(e.head || e.type || "misc");
+        const catLabel = EXPENSE_HEAD_LABELS[headKey] || e.type || "বিকেলের রুট খরচ";
+
+        await upsertCollectionDoc(
+          "expenses",
+          `exp_settle_${summaryId}_${idx}`,
+          {
+            date: settlementDate,
+            amount: amt,
+            source: "DSR",
+            category: catLabel,
+            isGeneralDiscount: false,
+            settlementManaged: true,
+            description: e.note
+              ? `${catLabel}: ${e.note} (SR: ${resolvedDsrName}, বিল #${billShortCode})`
+              : `DSR রুট খরচ (${catLabel}) - SR: ${resolvedDsrName} (বিল #${billShortCode})`,
+            refId: summaryId,
+            status: "approved",
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_exp_${idx}`,
+          entryKey: `settle:${summaryId}:exp:${idx}`,
+          companyId: activeCompanyId,
+          ledgerType: "EXPENSE",
+          partyId: headKey,
+          partyName: catLabel,
+          entryType: "EXPENSE",
+          debit: amt,
+          credit: 0,
+          expenseCategory: catLabel,
+          expenseSource: "DSR",
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: e.note
+            ? `${catLabel}: ${e.note} (${resolvedDsrName})`
+            : `DSR রুট খরচ (${catLabel}) - ${resolvedDsrName}`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+      }
+
+      // 8. Multi-method Cash/Bank/Mobile Payments -> Actor Single Cash Account / Selected Method Account
+      const rawPaymentLines =
+        Array.isArray(summ.payments) && summ.payments.some((p: any) => Number(p.amount) > 0)
+          ? summ.payments.filter((p: any) => Number(p.amount) > 0)
+          : Number(summ.totalPayments || summ.totalPaymentsValue || 0) > 0
+          ? [{ method: "Cash", amount: Number(summ.totalPayments || summ.totalPaymentsValue || 0) }]
+          : [];
+
+      let resolvedUserCash: { accountId: string; accountName: string; role: "MANAGER" | "ADMIN" | "COLLECTOR" } | null = null;
+      if (rawPaymentLines.some((p: any) => (p.method || "Cash").toLowerCase() === "cash")) {
+        resolvedUserCash = await resolveOrCreateUserCashAccount({
+          userEmail: actorEmail !== "system" ? actorEmail : user?.email,
+          userId: summ.settledByUserId || user?.uid,
+          userName: user?.displayName,
+          role: summ.settledByRole || role,
+          accounts: accounts.data || [],
+          companyId: activeCompanyId,
+        });
+      }
+
+      for (let idx = 0; idx < rawPaymentLines.length; idx++) {
+        const payItem = rawPaymentLines[idx];
+        const amt = Number(payItem.amount || 0);
+        if (amt <= 0) continue;
+        const method = payItem.method || "Cash";
+        const isCash = method.toLowerCase() === "cash";
+        const targetAccId = isCash
+          ? resolvedUserCash?.accountId || resolveCashAccountId("Cash", accounts.data || [])
+          : payItem.accountId || resolveCashAccountId(method, accounts.data || []);
+        const targetAccObj = (accounts.data || []).find((a: any) => a.id === targetAccId);
+        const targetAccName =
+          targetAccObj?.name || (isCash ? resolvedUserCash?.accountName : undefined) || method;
+        const accRole = targetAccObj
+          ? classifyAccountRole(targetAccObj)
+          : isCash
+          ? resolvedUserCash?.role || "MANAGER"
+          : "BANK";
+
+        await upsertCollectionDoc(
+          "payments",
+          `pay_settle_${summaryId}_${idx}`,
+          {
+            date: settlementDate,
+            type: "in",
+            amount: amt,
+            category: "DSR Route Sales Collection",
+            description: `বিকেলের রুট সেলস কালেকশন (${method}) - DSR: ${resolvedDsrName}, রুট: ${resolvedRouteName}`,
+            entityId: summ.dsrId || "cash",
+            method,
+            accountId: targetAccId,
+            custodyStage: accRole === "ADMIN" ? "ADMIN" : accRole === "COLLECTOR" ? "COLLECTOR" : accRole === "MANAGER" ? "MANAGER" : "BANK",
+            status: "approved",
+            approved: true,
+            approvalStatus: "Posted",
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
+            createdAt: nowIso,
+            refId: summaryId,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_cash_${idx}`,
+          entryKey: `settle:${summaryId}:cash:${idx}`,
+          companyId: activeCompanyId,
+          ledgerType: "CASH",
+          partyId: targetAccId,
+          partyName: targetAccName,
+          entryType: "COLLECTION",
+          debit: amt,
+          credit: 0,
+          accountId: targetAccId,
+          paymentMethod: method,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `সেটেলমেন্ট ${method} গ্রহণ (${resolvedRouteName} - ${resolvedDsrName})`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
+
+        if (accRole === "MANAGER") {
+          ledgerBatch.push({
+            id: `le_settle_${summaryId}_mgr_${idx}`,
+            entryKey: `settle:${summaryId}:mgr:${idx}`,
+            companyId: activeCompanyId,
+            ledgerType: "MANAGER",
+            partyId: "manager_cash_box",
+            partyName: "ম্যানেজার ক্যাশ বক্স",
+            entryType: "COLLECTION",
+            debit: amt,
+            credit: 0,
+            accountId: targetAccId,
+            paymentMethod: method,
+            referenceType: "settlement",
+            referenceId: summaryId,
+            approvalStatus: "Posted",
+            date: settlementDate,
+            description: `সেটেলমেন্ট ক্যাশ গ্রহণ (${resolvedRouteName} - ${resolvedDsrName})`,
+            createdBy: actorEmail,
+            approvedBy: actorEmail,
+            approvedAt: nowIso,
           });
         }
       }
-    }
 
-    // 8. Cash Collection into Cash Account
-    const totalPaymentsVal = Number(summ.totalPayments) || (summ.payments || []).reduce((acc: number, p: any) => acc + Number(p.amount || 0), 0);
-    if (totalPaymentsVal > 0) {
-      const hasCashPay = (payments.data || []).some((p: any) => p.refId === summaryId && p.category === "DSR Route Sales Collection");
-      if (!hasCashPay) {
-        await payments.add({
-          date: settlementDate,
-          type: "in",
-          amount: totalPaymentsVal,
-          category: "DSR Route Sales Collection",
-          description: `বিকেলের রুট সেলস ক্যাশ কালেকশন (DSR: ${dsrObj?.name || "DSR"}, রুট: ${routeObj?.name || "N/A"})`,
-          entityId: summ.dsrId || "cash",
-          method: "Cash",
-          accountId: "cash",
-          status: "approved",
-          approved: true,
-          createdBy: "System",
-          createdAt: new Date().toISOString(),
-          refId: summaryId
-        });
-      }
-    }
+      // 9. DSR Short / Advance Handling (dsrBalance already includes openingAdvance from AfternoonSettlement)
+      const netBalanceVal = Number(summ.dsrBalance ?? summ.netBalance ?? 0);
+      const openingAdvanceVal = Number(summ.openingAdvance || 0);
+      const rawDeficit = Math.max(0, openingAdvanceVal - netBalanceVal);
+      const advanceUsedVal = openingAdvanceVal > 0 ? Math.min(openingAdvanceVal, rawDeficit) : 0;
 
-    // 9. Discrepancy (Short) handling — FIX §11: পুরনো অ্যাডভান্স আগে খরচ হয়
-    const shortVal = Number(summ.dsrBalance !== undefined ? summ.dsrBalance : 0);
-    const openingAdvanceVal = Number(summ.openingAdvance || 0);
-    const effectiveShortVal = shortVal + openingAdvanceVal;
-    // পুরনো অ্যাডভান্সের যতটা এবারের ঘাটতি মেটালো → লেজারে ADVANCE_USED
-    const advanceUsedVal = openingAdvanceVal > 0 ? Math.min(openingAdvanceVal, Math.max(0, -shortVal)) : 0;
-    if (advanceUsedVal > 0) {
-      const hasAdvUsed = (transactions.data || []).some((t: any) => t.refId === summaryId && t.type === "ADVANCE_USED");
-      if (!hasAdvUsed) {
-        await transactions.add({
-          ref: summaryId,
-          refId: summaryId,
+      if (summ.dsrId && advanceUsedVal > 0) {
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_ADV_USED`,
+          {
+            ref: summaryId,
+            refId: summaryId,
+            partyId: summ.dsrId,
+            partyType: "STAFF",
+            type: "ADVANCE_USED",
+            amount: advanceUsedVal,
+            date: settlementDate,
+            description: `পুরনো অ্যাডভান্স সমন্বয় — ৳${advanceUsedVal} অ্যাডভান্স থেকে কাটা হলো (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_dsr_adv_used`,
+          entryKey: `settle:${summaryId}:dsr:adv_used`,
+          companyId: activeCompanyId,
+          ledgerType: "DSR",
           partyId: summ.dsrId,
-          partyType: "STAFF",
-          type: "ADVANCE_USED",
-          amount: advanceUsedVal,
+          partyName: resolvedDsrName,
+          entryType: "ADJUSTMENT",
+          debit: advanceUsedVal,
+          credit: 0,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
           date: settlementDate,
-          description: `পুরনো অ্যাডভান্স খরচ — ৳${advanceUsedVal} অ্যাডভান্স থেকে কাটা হলো (রুট বিল #${summaryId.slice(-4).toUpperCase()})`,
-          createdBy: "System",
-          createdAt: new Date().toISOString()
+          description: `পুরনো অ্যাডভান্স সমন্বয় (${resolvedRouteName} - বিল #${billShortCode})`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
         });
       }
-    }
-    // ঘাটতি নেই কিন্তু প্রদেয়ের চেয়ে বেশি জমা → অবশিষ্টটা DSR অ্যাডভান্স (কোম্পানি DSR-কে দেবে)
-    if (effectiveShortVal > 0 && shortVal >= 0) {
-      const hasSurplusAdv = (transactions.data || []).some((t: any) => t.refId === summaryId && t.type === "ADVANCE");
-      if (!hasSurplusAdv) {
-        await transactions.add({
-          ref: summaryId,
-          refId: summaryId,
+
+      const newSurplusAdvance = Math.round((netBalanceVal - openingAdvanceVal) * 100) / 100;
+      if (summ.dsrId && newSurplusAdvance > 0 && netBalanceVal > 0) {
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_ADV`,
+          {
+            ref: summaryId,
+            refId: summaryId,
+            partyId: summ.dsrId,
+            partyType: "STAFF",
+            type: "ADVANCE",
+            amount: newSurplusAdvance,
+            date: settlementDate,
+            description: `DSR অ্যাডভান্স — প্রদেয়ের চেয়ে ৳${newSurplusAdvance} বেশি জমা (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
+
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_dsr_adv`,
+          entryKey: `settle:${summaryId}:dsr:adv`,
+          companyId: activeCompanyId,
+          ledgerType: "DSR",
           partyId: summ.dsrId,
-          partyType: "STAFF",
-          type: "ADVANCE",
-          amount: effectiveShortVal,
+          partyName: resolvedDsrName,
+          entryType: "DSR_SETTLEMENT",
+          debit: 0,
+          credit: newSurplusAdvance,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
           date: settlementDate,
-          description: `DSR অ্যাডভান্স — প্রদেয়ের চেয়ে ৳${effectiveShortVal} বেশি জমা (রুট বিল #${summaryId.slice(-4).toUpperCase()})`,
-          createdBy: "System",
-          createdAt: new Date().toISOString()
+          description: `DSR অ্যাডভান্স জমা (${resolvedRouteName} - বিল #${billShortCode})`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
         });
       }
-    }
-    if (effectiveShortVal < 0) {
-      const shortAmount = Math.abs(effectiveShortVal);
-      if (dsrObj) {
-        const hasShortPay = (payments.data || []).some((p: any) => p.refId === summaryId && (p.category === "Manager Salary Advance" || p.category === "Recoverable Debt"));
-        if (!hasShortPay) {
-          const basicSalary = Number(dsrObj.salary || dsrObj.Salary || 12000);
-          const advanceAmount = Math.min(shortAmount, basicSalary);
-          const debtAmount = shortAmount > basicSalary ? shortAmount - basicSalary : 0;
 
-          if (advanceAmount > 0) {
-            await payments.add({
-              date: settlementDate,
-              type: "out",
-              amount: advanceAmount,
-              category: "Manager Salary Advance",
-              description: `হিসাবের শর্ট সমন্বয় ও অগ্রিম বেতন (Short Balance Salary Advance) - রুট বিল #${summaryId.slice(-4).toUpperCase()}`,
-              entityId: summ.dsrId,
-              method: "Adjustment",
-              accountId: "cash",
-              status: "approved",
-              approved: true,
-              createdBy: "System",
-              createdAt: new Date().toISOString(),
-              refId: summaryId
-            });
-          }
+      if (summ.dsrId && netBalanceVal < 0) {
+        const shortAmount = Math.round(Math.abs(netBalanceVal) * 100) / 100;
+        await upsertCollectionDoc(
+          "transactions",
+          `SETTLE_${summaryId}_SHORT`,
+          {
+            ref: summaryId,
+            refId: summaryId,
+            partyId: summ.dsrId,
+            partyType: "STAFF",
+            type: "SHORT",
+            amount: shortAmount,
+            date: settlementDate,
+            description: `রুট হিসাবের শর্ট/ঘাটতি (DSR Short Due) — ${resolvedRouteName} (বিল #${billShortCode})`,
+            approved: true,
+            createdBy: actorEmail,
+            createdAt: nowIso,
+          },
+          { companyId: activeCompanyId }
+        );
 
-          if (debtAmount > 0) {
-            await payments.add({
-              date: settlementDate,
-              type: "out",
-              amount: debtAmount,
-              category: "Recoverable Debt",
-              description: `অতিরিক্ত শর্ট রিকভারেবল ডেট (Recoverable Debt - Short exceeds Salary) - রুট বিল #${summaryId.slice(-4).toUpperCase()}`,
-              entityId: summ.dsrId,
-              method: "Adjustment",
-              accountId: "cash",
-              status: "approved",
-              approved: true,
-              createdBy: "System",
-              createdAt: new Date().toISOString(),
-              refId: summaryId
-            });
-          }
+        ledgerBatch.push({
+          id: `le_settle_${summaryId}_dsr_short`,
+          entryKey: `settle:${summaryId}:dsr:short`,
+          companyId: activeCompanyId,
+          ledgerType: "DSR",
+          partyId: summ.dsrId,
+          partyName: resolvedDsrName,
+          entryType: "DSR_DUE",
+          debit: shortAmount,
+          credit: 0,
+          referenceType: "settlement",
+          referenceId: summaryId,
+          approvalStatus: "Posted",
+          date: settlementDate,
+          description: `রুট সেটেলমেন্ট শর্ট/বকেয়া (${resolvedRouteName} - বিল #${billShortCode})`,
+          createdBy: actorEmail,
+          approvedBy: actorEmail,
+          approvedAt: nowIso,
+        });
 
-          if (!summ.approved) {
-            await staff.update(dsrObj.id, {
-              balance: (Number(dsrObj.balance) || 0) - shortAmount
-            });
-          }
+        if (dsrObj && !baseSumm?.settlementOutputsSynced) {
+          await staff.update(dsrObj.id, {
+            balance: (Number(dsrObj.balance) || 0) - shortAmount,
+          });
         }
       }
+
+      // Post new canonical ledger entries (skip existing IDs to obey non-admin ledger_entries rules)
+      const freshLedgerEntries = ledgerBatch.filter((e) => !e.id || !existingLedgerIds.has(e.id));
+      if (freshLedgerEntries.length > 0) {
+        await postLedgerEntries(freshLedgerEntries, { companyId: activeCompanyId });
+      }
+
+      // 10. Mark Summary as settled & approved
+      await summaries.update(summaryId, {
+        status: "settled",
+        approved: true,
+        settlementOutputsSynced: true,
+        routeName: resolvedRouteName,
+        dsrName: resolvedDsrName,
+        settledByEmail: actorEmail,
+        settledAt: summ.settledAt || nowIso,
+      });
+
+      try {
+        await logAdminActivity(
+          "approve_settlement",
+          `ডিএসআর বিকাল হিসাব (সেটেলমেন্ট) অনুমোদন ও লেজার সিঙ্ক সম্পন্ন: স্টাফ '${resolvedDsrName}' (রুট: ${resolvedRouteName}, মোট বিক্রয়: ${totalSalesValue} ৳, ID: ${summaryId})`
+        );
+      } catch (e) {}
+    } finally {
+      syncingSettlementsRef.current.delete(summaryId);
     }
-
-    // 10. Mark Summary as settled & approved
-    await summaries.update(summaryId, {
-      status: "settled",
-      approved: true
-    });
-
-    try {
-      await logAdminActivity("approve_settlement", `ডিএসআর বিকাল হিসাব (সেটেলমেন্ট) অনুমোদন ও লেজার সিঙ্ক সম্পন্ন: স্টাফ '${dsrObj?.name || "N/A"}' (মোট বিক্রয়: ${totalSalesValue} ৳, ID: ${summaryId})`);
-    } catch (e) {}
   };
 
   const onRejectSettlement = async (summaryId: string) => {
@@ -1132,9 +1937,14 @@ export default function App() {
     const payment = payments.data.find(p => p.id === paymentId);
     if (!payment || payment.approved || payment.status === "approved") return;
 
-    await payments.update(paymentId, {
-      status: "approved",
-      approved: true
+    await approvePaymentWithLedger({
+      payment,
+      customers: customers.data || [],
+      suppliers: suppliers.data || [],
+      staff: staff.data || [],
+      accounts: accounts.data || [],
+      actorEmail: user?.email || "system",
+      updatePayment: payments.update,
     });
 
     try {
@@ -1153,6 +1963,66 @@ export default function App() {
 
     try {
       await logAdminActivity("reject_payment", `ফিন্যান্স পেমেন্ট এন্ট্রি বাতিল করা হয়েছে: বিবরণ '${payment.description || "N/A"}' (টাকার পরিমাণ: ${payment.amount || 0} ৳, ID: ${paymentId})`);
+    } catch (e) {}
+  };
+
+  const onApproveTransfer = async (transferId: string) => {
+    const tr = transfers.data.find((t: any) => t.id === transferId);
+    if (!tr || tr.approved === true || tr.status === "approved") return;
+
+    await approveTransferWithLedger({
+      transfer: tr,
+      accounts: accounts.data || [],
+      staff: staff.data || [],
+      actorEmail: user?.email || "system",
+      updateTransfer: transfers.update,
+    });
+
+    try {
+      await logAdminActivity(
+        "approve_transfer",
+        `ফান্ড/ক্যাশ ট্রান্সফার অনুমোদন করা হয়েছে: ${tr.fromAccountName || tr.fromAccountId || "উৎস"} → ${tr.toAccountName || tr.toAccountId || "গন্তব্য"} (${tr.amount || 0} ৳, ID: ${transferId})`
+      );
+    } catch (e) {}
+  };
+
+  const onRejectTransfer = async (transferId: string) => {
+    const tr = transfers.data.find((t: any) => t.id === transferId);
+    if (!tr || tr.approved === true || tr.status === "approved" || tr.status === "rejected") return;
+
+    await transfers.update(transferId, {
+      status: "rejected",
+      approved: false,
+      approvalStatus: "Cancelled",
+      rejectedBy: user?.email || "system",
+      rejectedAt: new Date().toISOString(),
+    });
+
+    try {
+      await logAdminActivity(
+        "reject_transfer",
+        `ফান্ড ট্রান্সফার বাতিল করা হয়েছে: (${tr.amount || 0} ৳, ID: ${transferId})`
+      );
+    } catch (e) {}
+  };
+
+  const onReverseTransfer = async (transferId: string) => {
+    const tr = transfers.data.find((t: any) => t.id === transferId);
+    if (!tr) return;
+
+    await cancelOrReverseTransfer({
+      transfer: tr,
+      reason: "Reversed by admin",
+      actorEmail: user?.email || "system",
+      existingLedgerEntries: ledgerEntries.data || [],
+      updateTransfer: transfers.update,
+    });
+
+    try {
+      await logAdminActivity(
+        "reverse_transfer",
+        `ফান্ড ট্রান্সফার রিভার্স করা হয়েছে: (${tr.amount || 0} ৳, ID: ${transferId})`
+      );
     } catch (e) {}
   };
 
@@ -1397,11 +2267,19 @@ export default function App() {
         return (
           <ReportsPage
             sales={sales.data}
+            summaries={summaries.data}
             customers={customers.data}
             transactions={transactions.data}
+            ledgerEntries={ledgerEntries.data}
             damageInventory={damageInventory.data}
+            stockMovements={stockMovements.data}
+            supplierClaims={supplierClaims.data}
             expenses={expenses.data}
+            payments={payments.data}
             products={products.data}
+            suppliers={suppliers.data}
+            staff={staff.data}
+            routes={routes.data}
           />
         );
       case "inventory":
@@ -1427,6 +2305,9 @@ export default function App() {
             products={products.data} 
             suppliers={suppliers.data}
             damageInventory={ { ...damageInventory, add: async (item) => { await damageInventory.add(item); } } }
+            addClaim={supplierClaims.add}
+            updateClaim={supplierClaims.update}
+            ledgerEntries={ledgerEntries.data}
             user={user}
             role={role}
           />
@@ -1598,6 +2479,8 @@ export default function App() {
             routes={routes.data}
             customers={customers.data}
             suppliers={suppliers.data}
+            accounts={accounts.data}
+            user={user}
             updateSummary={summaries.update}
             updateCustomer={customers.update}
             updateProduct={products.update}
@@ -1629,6 +2512,8 @@ export default function App() {
             sales={sales.data}
             summaries={summaries.data}
             payments={payments.data}
+            transfers={transfers.data}
+            accounts={accounts.data}
             customers={customers.data}
             staff={staff.data}
             routes={routes.data}
@@ -1640,6 +2525,8 @@ export default function App() {
             onRejectSettlement={onRejectSettlement}
             onApprovePayment={onApprovePayment}
             onRejectPayment={onRejectPayment}
+            onApproveTransfer={onApproveTransfer}
+            onRejectTransfer={onRejectTransfer}
             subDbs={subDbs.data}
             onApproveSubDb={onApproveSubDb}
             onRejectSubDb={onRejectSubDb}
@@ -1709,6 +2596,9 @@ export default function App() {
             expenses={expenses.data}
             damageInventory={damageInventory.data}
             transactions={transactions.data}
+            ledgerEntries={ledgerEntries.data}
+            stockMovements={stockMovements.data}
+            supplierClaims={supplierClaims.data}
           />
         );
       case "pnl":
@@ -1735,6 +2625,9 @@ export default function App() {
             expenses={expenses.data}
             damageInventory={damageInventory.data}
             transactions={transactions.data}
+            ledgerEntries={ledgerEntries.data}
+            stockMovements={stockMovements.data}
+            supplierClaims={supplierClaims.data}
           />
         );
       case "subdb":
@@ -1769,6 +2662,8 @@ export default function App() {
             products={products.data}
             transactions={transactions.data}
             accounts={accounts.data}
+            staff={staff.data}
+            user={user}
             addPayment={payments.add}
             role={role}
           />
@@ -1788,9 +2683,13 @@ export default function App() {
             removePayment={async (id) => { await payments.remove(id); }} 
             addTransfer={async (t) => { await transfers.add(t); }}
             updateTransfer={transfers.update}
+            onApproveTransfer={onApproveTransfer}
+            onRejectTransfer={onRejectTransfer}
+            onReverseTransfer={onReverseTransfer}
             role={role}
             user={user}
             accounts={accounts.data}
+            ledgerEntries={ledgerEntries.data}
             addAccount={async (a) => { await accounts.add(a); }}
             updateAccount={accounts.update}
             removeAccount={async (id) => { await accounts.remove(id); }}
@@ -1802,6 +2701,9 @@ export default function App() {
         return (
           <ExpenseLedgerView
             expenses={expenses.data}
+            payments={payments.data}
+            summaries={summaries.data}
+            ledgerEntries={ledgerEntries.data}
             addExpense={async (e) => { await expenses.add(e); }}
             removeExpense={async (id) => { await expenses.remove(id); }}
             updateExpense={expenses.update}
@@ -1840,6 +2742,10 @@ export default function App() {
             suppliers={suppliers.data}
             products={products.data}
             addTransaction={async (tx) => { await transactions.add(tx); }}
+            ledgerEntries={ledgerEntries.data}
+            accounts={accounts.data}
+            subDbs={subDbs.data}
+            addPayment={payments.add}
             role={role}
             userEmail={user?.email || ""}
           />
@@ -1868,6 +2774,9 @@ export default function App() {
             expenses={expenses.data}
             damageInventory={damageInventory.data}
             transactions={transactions.data}
+            ledgerEntries={ledgerEntries.data}
+            stockMovements={stockMovements.data}
+            supplierClaims={supplierClaims.data}
           />
         );
       case "daily-cash-book":
@@ -1894,6 +2803,9 @@ export default function App() {
             expenses={expenses.data}
             damageInventory={damageInventory.data}
             transactions={transactions.data}
+            ledgerEntries={ledgerEntries.data}
+            stockMovements={stockMovements.data}
+            supplierClaims={supplierClaims.data}
           />
         );
       case "ledger":
@@ -2056,8 +2968,9 @@ export default function App() {
   const pendingSalesCount = (sales.data || []).filter((s: any) => s.status === "pending_approval" || s.approved === false).length;
   const pendingSettlementsCount = (summaries.data || []).filter((s: any) => s.status === "pending_approval" || s.approved === false).length;
   const pendingPaymentsCount = (payments.data || []).filter((p: any) => p.status === "pending_approval" || p.approved === false).length;
+  const pendingTransfersCount = (transfers.data || []).filter((t: any) => t.status === "pending_approval" || t.approved === false).length;
   const pendingSubDbsCount = (subDbs.data || []).filter((s: any) => s.status === "pending_approval" || s.approved === false).length;
-  const totalPendingApprovals = pendingSalesCount + pendingSettlementsCount + pendingPaymentsCount + pendingSubDbsCount;
+  const totalPendingApprovals = pendingSalesCount + pendingSettlementsCount + pendingPaymentsCount + pendingTransfersCount + pendingSubDbsCount;
 
   return (
     <div className="flex bg-[#F8F9FA] min-h-screen">

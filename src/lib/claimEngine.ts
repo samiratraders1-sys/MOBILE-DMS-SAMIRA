@@ -67,7 +67,7 @@ export const CLAIM_TYPE_META: Record<ClaimType, ClaimTypeMeta> = {
     shortLabel: "Discount",
     labelBn: "ডিসকাউন্ট ক্লেম",
     labelEn: "Discount Claim",
-    supportsProducts: false,
+    supportsProducts: true,
     badgeClass: "bg-blue-50 text-blue-700 border-blue-200",
     description: "মার্কেটে প্রদত্ত অনুমোদিত ক্যাশ/রুট ডিসকাউন্ট দাবি",
   },

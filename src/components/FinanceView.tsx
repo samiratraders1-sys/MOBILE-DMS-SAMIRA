@@ -21,9 +21,11 @@ import { PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip } from "recha
 import VoiceNoteRecorder from "./VoiceNoteRecorder";
 
 import {
+  classifyAccountRole,
   computeAccountBalancesFromLedger,
   inferTransferType,
   reconcileCashAndCustody,
+  resolveOrCreateUserCashAccount,
   validateTransferRequest,
 } from "../lib/collectionEngine";
 import type { CashTransferType } from "../types";
@@ -47,6 +49,8 @@ interface FinanceProps {
   removePayment: (id: string) => Promise<void>;
   addTransfer: (t: any) => Promise<void>;
   updateTransfer: (id: string, t: any) => Promise<void>;
+  onApproveTransfer?: (id: string) => Promise<void>;
+  onRejectTransfer?: (id: string) => Promise<void>;
   onReverseTransfer?: (id: string) => Promise<void>;
   role?: string;
   user?: any;
@@ -73,6 +77,8 @@ export default function FinanceView({
   removePayment, 
   addTransfer, 
   updateTransfer, 
+  onApproveTransfer,
+  onRejectTransfer,
   onReverseTransfer,
   role, 
   user,
@@ -84,6 +90,20 @@ export default function FinanceView({
   addExpense,
   incomeCategories = []
 }: FinanceProps) {
+  const ensuredUserAccRef = React.useRef<string>("");
+  React.useEffect(() => {
+    if (!user || role === "view-only") return;
+    const key = `${user?.uid || ""}_${user?.email || ""}_${role}`;
+    if (ensuredUserAccRef.current === key) return;
+    ensuredUserAccRef.current = key;
+    resolveOrCreateUserCashAccount({
+      userEmail: user?.email,
+      userId: user?.uid,
+      userName: user?.displayName,
+      role,
+      accounts,
+    }).catch((err) => console.error("Ensure user cash account failed:", err));
+  }, [user?.uid, user?.email, role, accounts]);
   const [showAdd, setShowAdd] = useState(false);
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
   const [showAddAccount, setShowAddAccount] = useState(false);
@@ -320,7 +340,7 @@ export default function FinanceView({
     const validation = validateTransferRequest({
       transferType: resolvedType,
       amount,
-      fromAccountId: resolvedType === "COLLECTOR_TO_MANAGER" ? undefined : fromId,
+      fromAccountId: fromId || undefined,
       toAccountId: toId,
       collectorId: collectorId || undefined,
       accountSnapshots: calculatedAccounts,
@@ -338,8 +358,8 @@ export default function FinanceView({
       date: new Date().toISOString().split('T')[0],
       amount,
       transferType: resolvedType,
-      fromAccountId: resolvedType === "COLLECTOR_TO_MANAGER" ? "" : fromId,
-      fromAccountName: resolvedType === "COLLECTOR_TO_MANAGER" ? (collectorObj?.name || "Collector") : (fromAcc?.name || ""),
+      fromAccountId: fromId || "",
+      fromAccountName: fromAcc?.name || (collectorObj?.name || "Collector"),
       toAccountId: toId,
       toAccountName: toAcc?.name || "",
       collectorId: collectorId || undefined,
@@ -359,7 +379,9 @@ export default function FinanceView({
       setTransferCollectorId("");
       toast.success(
         requiresApproval
-          ? "ফান্ড হ্যান্ডওভার / ট্রান্সফার প্রস্তাব অ্যাডমিন অনুমোদনের জন্য পাঠানো হয়েছে!"
+          ? resolvedType === "COLLECTOR_TO_MANAGER"
+            ? "ফান্ড হ্যান্ডওভার ম্যানেজার অনুমোদনের জন্য পাঠানো হয়েছে!"
+            : "ফান্ড হ্যান্ডওভার / ট্রান্সফার প্রস্তাব অ্যাডমিন অনুমোদনের জন্য পাঠানো হয়েছে!"
           : "ফান্ড সফলভাবে স্থানান্তর ও লেজারে পোস্ট করা হয়েছে!"
       );
     } catch (err: any) {
@@ -723,25 +745,43 @@ export default function FinanceView({
                     <p className="text-xs text-gray-500 font-semibold mt-1">{tr.description || "ফান্ড ট্রান্সফার"}</p>
                   </div>
                 </div>
-                <div className="flex justify-between items-center border-t pt-4 mt-4">
-                  <div>
-                    <span className="text-[10px] font-bold uppercase text-gray-400 block">পরিমাণ</span>
-                    <span className={`text-lg font-black ${isReversed ? "line-through text-gray-400" : "text-purple-700"}`}>
-                      {formatCurrency(tr.amount)}
-                    </span>
+                  <div className="flex justify-between items-center border-t pt-4 mt-4 gap-2">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase text-gray-400 block">পরিমাণ</span>
+                      <span className={`text-lg font-black ${isReversed ? "line-through text-gray-400" : "text-purple-700"}`}>
+                        {formatCurrency(tr.amount)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {isPending && !isReversed && onApproveTransfer && (role === "admin" || (role === "manager" && (tr.transferType === "COLLECTOR_TO_MANAGER" || classifyAccountRole(accounts.find(a => a.id === tr.toAccountId)) === "MANAGER"))) && (
+                        <button
+                          onClick={() => onApproveTransfer(tr.id)}
+                          className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 text-[11px] font-bold cursor-pointer"
+                        >
+                          অনুমোদন করুন
+                        </button>
+                      )}
+                      {isPending && !isReversed && onRejectTransfer && (role === "admin" || (role === "manager" && (tr.transferType === "COLLECTOR_TO_MANAGER" || classifyAccountRole(accounts.find(a => a.id === tr.toAccountId)) === "MANAGER"))) && (
+                        <button
+                          onClick={() => onRejectTransfer(tr.id)}
+                          className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px] font-bold cursor-pointer"
+                        >
+                          নাকচ
+                        </button>
+                      )}
+                      {role === "admin" && !isPending && !isReversed && onReverseTransfer && (
+                        <button
+                          onClick={() => onReverseTransfer(tr.id)}
+                          className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px] font-bold cursor-pointer"
+                        >
+                          রিভার্স
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  {role === "admin" && !isReversed && onReverseTransfer && (
-                    <button
-                      onClick={() => onReverseTransfer(tr.id)}
-                      className="px-3 py-1.5 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-[11px] font-bold cursor-pointer"
-                    >
-                      {isPending ? "বাতিল" : "রিভার্স"}
-                    </button>
-                  )}
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
           {transfers.length === 0 && (
             <div className="col-span-full py-20 text-center bg-white border border-dashed rounded-3xl text-gray-300">
               কোনো ফান্ড ট্রান্সফার বা হ্যান্ডওভার রেকর্ড পাওয়া যায়নি
@@ -1036,19 +1076,29 @@ export default function FinanceView({
                     </select>
                  </div>
                  {transferStage === "COLLECTOR_TO_MANAGER" ? (
-                   <div>
-                      <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">কালেক্টর / DSR নির্বাচন*</label>
-                      <select
-                        value={transferCollectorId}
-                        onChange={(e) => setTransferCollectorId(e.target.value)}
-                        required
-                        className="w-full p-3 border rounded-xl text-sm bg-white font-bold"
-                      >
-                        <option value="">কালেক্টর বাছাই করুন...</option>
-                        {staff.map(st => (
-                          <option key={st.id} value={st.id}>{st.name} ({st.role || "DSR"})</option>
-                        ))}
-                      </select>
+                   <div className="space-y-3">
+                     <div>
+                        <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">কালেকশন ক্যাশ অ্যাকাউন্ট (উৎস)</label>
+                        <select name="fromAccountId" className="w-full p-3 border rounded-xl text-sm bg-white">
+                          <option value="">-- কালেক্টর / ক্যাশ অ্যাকাউন্ট (ঐচ্ছিক) --</option>
+                          {calculatedAccounts.filter((a) => a.type === "Cash").map((a) => (
+                            <option key={a.id} value={a.id}>{a.name} (বালঞ্চ: {formatCurrency(a.balance)})</option>
+                          ))}
+                        </select>
+                     </div>
+                     <div>
+                        <label className="text-[10px] font-bold text-gray-400 uppercase tracking-widest block mb-1">কালেক্টর / DSR নির্বাচন (ঐচ্ছিক)</label>
+                        <select
+                          value={transferCollectorId}
+                          onChange={(e) => setTransferCollectorId(e.target.value)}
+                          className="w-full p-3 border rounded-xl text-sm bg-white font-bold"
+                        >
+                          <option value="">কালেক্টর বাছাই করুন...</option>
+                          {staff.map(st => (
+                            <option key={st.id} value={st.id}>{st.name} ({st.role || "DSR"})</option>
+                          ))}
+                        </select>
+                     </div>
                    </div>
                  ) : (
                    <div>
