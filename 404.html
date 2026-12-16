@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Samira Traders - DMS</title>
+    <script>
+      (function() {
+        try {
+          const saved = localStorage.getItem("app_theme");
+          if (saved === "dark") {
+            document.documentElement.classList.add("dark");
+          }
+          if ("caches" in window) {
+            caches.delete("samira-traders-v2.1.0").catch(function() {});
+          }
+        } catch (e) {}
+      })();
+
+      window.onerror = function(message, source, lineno, colno, error) {
+        fetch("/api/log-error", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "onerror",
+            message: message,
+            source: source,
+            lineno: lineno,
+            colno: colno,
+            stack: error ? error.stack : null,
+            userAgent: navigator.userAgent
+          })
+        }).catch(err => console.error("Error reporting failed:", err));
+        return false;
+      };
+
+      window.onunhandledrejection = function(event) {
+        fetch("/api/log-error", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            type: "onunhandledrejection",
+            message: event.reason ? event.reason.message || String(event.reason) : "Unhandled Rejection",
+            stack: event.reason ? event.reason.stack : null,
+            userAgent: navigator.userAgent
+          })
+        }).catch(err => console.error("Rejection reporting failed:", err));
+      };
+    </script>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='black'/><path d='M30 30h40v40H30z' fill='white'/></svg>">
+
+    <link rel="manifest" href="./manifest.json" />
+    <script type="module" crossorigin src="./assets/index-C5HvJ1WY.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-RMTBE_Ma.css">
+  <link rel="manifest" href="./manifest.webmanifest"><script id="vite-plugin-pwa:register-sw" src="./registerSW.js"></script></head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+
